@@ -2,15 +2,26 @@
 
 **更现代、更智能、完全开源的 Windows 效率工具箱。**
 
-在光标旁长按右键。上方是固定的常用应用，下方根据当前窗口显示网页、表格或文件工具。用 Rust 和 Win32 编写，支持 Windows 10 / 11 x64，界面为简体中文。无需账户、管理员权限或额外的 Web 运行时。
+长按鼠标右键，MicaDeck 就会在光标旁打开。面板上方固定常用应用，下方的工具随当前窗口变化。你可以在 Chrome 或 Edge 里恢复刚关掉的标签页，在 Excel 里筛选数据，在文件资源管理器里复制路径。短按右键仍会打开原来的菜单。
 
-[下载最新版本](../../releases/latest) · [Windows 构建](../../actions/workflows/windows.yml) · [实机测试清单](docs/compatibility.md)
+MicaDeck 是用 Rust 和 Win32 编写的原生 Windows 应用，提供简体中文界面，无需账户、管理员权限或额外的 Web 运行时。
+
+## 下载 v0.2.0 · Windows 10 / 11 x64
+
+- **[下载 EXE](https://github.com/Kris-2023/MicaDeck/releases/download/v0.2.0/micadeck.exe)**　直接运行 `micadeck.exe`，无需安装。
+- **[下载免安装 ZIP](https://github.com/Kris-2023/MicaDeck/releases/download/v0.2.0/MicaDeck-0.2.0-Windows-x64.zip)**　解压后运行其中的 `micadeck.exe`。
+
+两种下载方式提供相同的程序。此版本未签名，可对照 [v0.2.0 发布页](https://github.com/Kris-2023/MicaDeck/releases/tag/v0.2.0) 核验所下载文件的 SHA-256。
+
+[查看最新版本](https://github.com/Kris-2023/MicaDeck/releases/latest) · [Windows 构建](https://github.com/Kris-2023/MicaDeck/actions/workflows/windows.yml) · [实机测试清单](docs/compatibility.md)
 
 ## 开始使用
 
-1. 下载 `micadeck.exe` 直接运行，或解压 `MicaDeck-0.2.0-Windows-x64.zip` 并运行其中的同名文件。两份程序完全相同。当前为未签名的 Windows x64 程序，可以对照发布页核验 SHA-256。
-2. 如果正在运行 v0.1，请先从旧版托盘菜单退出。检测到旧版运行时，MicaDeck 仍可通过托盘打开，会等旧版退出后再接管长按。
-3. 在目标窗口里长按右键约 350 毫秒，松手后左键点一个图标。短按保留原生右键菜单。按 Esc、点右上角关闭或点外部可收起。要完全退出，请使用系统托盘右键菜单。
+如果正在运行 v0.1，请先从旧版托盘菜单退出。MicaDeck 会等旧版退出后再接管长按右键的操作。在此之前，你仍可从托盘打开新版面板。
+
+1. 在目标窗口里长按右键约 350 毫秒，等面板出现后松手。
+2. 用鼠标左键点击上方的应用图标，或选择下方的工具。
+3. 按 `Esc` 或点击右上角的关闭按钮即可收起面板。未钉住时，点击面板外部也可收起。要完全退出，请使用系统托盘右键菜单。
 
 ## 让面板适应工作
 
@@ -48,9 +59,11 @@
 
 ## 从源码构建
 
-在安装了 Visual Studio C++ 桌面开发工具与 Windows SDK 的 x64 Developer PowerShell 中，使用稳定版 Rust 和 MSVC 工具链。
+安装 Git、稳定版 Rust（MSVC 工具链）、Visual Studio C++ 桌面开发工具和 Windows SDK，然后在 x64 Developer PowerShell 中运行以下命令。
 
 ```powershell
+git clone https://github.com/Kris-2023/MicaDeck.git
+Set-Location MicaDeck
 cargo build --locked --release
 .\target\release\micadeck.exe
 ```

@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "A native, mouse-first Windows toolbox with app-specific actions"
+repository = "https://github.com/Kris-2023/MicaDeck"
 publish = false
 
 [dependencies]
