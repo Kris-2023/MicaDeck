@@ -1,8 +1,10 @@
-//! Double-buffered native panel. App icons are read from the user's own EXEs.
-use crate::config::{validate_path, Config, Entry};
-use crate::layout::{px, Box2, Target, HEIGHT, SETTINGS_Y, WIDTH};
+//! Double-buffered Win32 panel. Native HICONs for programs, vector art for local actions.
+use crate::config::{local_target, Config, Kind, Scene};
+use crate::layout::{Hit, Layout, TOOLS};
 use crate::wide;
+use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
@@ -10,14 +12,8 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-const INK: u32 = 0x192c2a;
-const TEXT: u32 = 0x263937;
-const MUTED: u32 = 0x596d6b;
-const ACCENT: u32 = 0x087564;
-const SOFT: u32 = 0xe2f4ed;
-const BG: u32 = 0xf6f8f8;
-const LINE: u32 = 0xdfe7e6;
-const WHITE: u32 = 0xffffff;
+#[path = "panel_art.rs"]
+mod art;
 
 pub struct GdiSession(usize);
 impl GdiSession {
@@ -33,13 +29,16 @@ impl GdiSession {
         }
     }
 }
+
 impl Drop for GdiSession {
     fn drop(&mut self) {
         unsafe { GdiplusShutdown(self.0) }
     }
 }
 
-pub struct Icon(pub HICON);
+// Keep the native handle for tray and dialogs. Extract the alpha channel once
+// so GDI+ can resample it along with the color when hovering or changing DPI.
+pub struct Icon(pub HICON, Option<(i32, Vec<u32>)>);
 impl Drop for Icon {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -54,119 +53,191 @@ impl Icon {
     pub fn brand(size: i32) -> Self {
         unsafe {
             let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
-            Self(LoadImageW(module, 1usize as _, IMAGE_ICON, size, size, 0))
+            Self(
+                LoadImageW(module, 1usize as _, IMAGE_ICON, size, size, 0),
+                None,
+            )
         }
     }
 
-    pub fn load(entry: Option<&Entry>) -> Self {
+    pub fn load(path: &Path, size: i32) -> Self {
         let mut h = null_mut();
-        if let Some(e) = entry.filter(|e| validate_path(&e.path)) {
-            let file: Vec<u16> = e.path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Respect local shortcut checks and never ask the shell to follow an
+        // arbitrary shortcut icon location (which could point at a network share).
+        if let Some(path) = local_target(path) {
+            let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             unsafe {
-                if PrivateExtractIconsW(file.as_ptr(), 0, 64, 64, &mut h, null_mut(), 1, 0) != 1 {
+                if PrivateExtractIconsW(file.as_ptr(), 0, size, size, &mut h, null_mut(), 1, 0) != 1
+                {
                     h = null_mut();
                 }
             }
         }
-        Self(h)
+        Self(h, unsafe { Self::pixels(h) })
+    }
+
+    unsafe fn pixels(h: HICON) -> Option<(i32, Vec<u32>)> {
+        let mut info: ICONINFO = std::mem::zeroed();
+        if h.is_null() || GetIconInfo(h, &mut info) == 0 {
+            return None;
+        }
+        DeleteObject(info.hbmMask);
+        let color = info.hbmColor;
+        if color.is_null() {
+            return None;
+        }
+        let mut bm: BITMAP = std::mem::zeroed();
+        let mut out = None;
+        if GetObjectW(
+            color,
+            std::mem::size_of::<BITMAP>() as _,
+            (&mut bm as *mut BITMAP).cast(),
+        ) != 0
+            && bm.bmBitsPixel == 32
+            && bm.bmWidth == bm.bmHeight
+            && (1..=512).contains(&bm.bmWidth)
+        {
+            let n = bm.bmWidth;
+            let mut data = vec![0u32; (n * n) as usize];
+            let mut dib: BITMAPINFO = std::mem::zeroed();
+            dib.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            dib.bmiHeader.biWidth = n;
+            dib.bmiHeader.biHeight = -n;
+            dib.bmiHeader.biPlanes = 1;
+            dib.bmiHeader.biBitCount = 32;
+            let dc = GetDC(null_mut());
+            if !dc.is_null() {
+                let rows = GetDIBits(
+                    dc,
+                    color,
+                    0,
+                    n as u32,
+                    data.as_mut_ptr().cast(),
+                    &mut dib,
+                    DIB_RGB_COLORS,
+                );
+                ReleaseDC(null_mut(), dc);
+                if rows == n && data.iter().any(|p| p >> 24 != 0) {
+                    out = Some((n, data));
+                }
+            }
+        }
+        DeleteObject(color);
+        out
+    }
+
+    pub fn handle(&self) -> HICON {
+        self.0
     }
 }
 
-#[derive(Default)]
-pub struct View {
-    pub settings: bool,
-    pub hot: Option<Target>,
-    pub pressed: Option<Target>,
-    pub focus: Option<Target>,
+pub struct View<'a> {
+    pub config: &'a Config,
+    pub scene: Scene,
+    pub context: &'a str,
+    pub context_icon: Option<&'a Icon>,
+    pub icons: &'a HashMap<u64, Icon>,
+    pub hover: Hit,
+    pub dragging: Option<usize>,
+    pub pinned: bool,
+    pub editing: bool,
+    pub toast: Option<&'a str>,
 }
 
-impl View {
-    fn active(&self, target: Target) -> bool {
-        self.hot == Some(target) || self.focus == Some(target)
+struct Palette {
+    ink: u32,
+    muted: u32,
+    accent: u32,
+    line: u32,
+    active: u32,
+    edge: u32,
+    wash: u32,
+    hot: u32,
+    danger: u32,
+    // The tint belongs to the panel. No desktop capture or wallpaper sampling.
+    tint: [u32; 3],
+}
+
+const DAY: Palette = Palette {
+    ink: 0xff142232,
+    muted: 0xff506073,
+    accent: 0xff007767,
+    line: 0x1d173044,
+    active: 0x20048171,
+    edge: 0xdfffffff,
+    wash: 0x11283f5a,
+    hot: 0x95ffffff,
+    danger: 0xffba3542,
+    tint: [0xfffbf5ee, 0xffe9f3fc, 0xffd5f1f1],
+};
+const NIGHT: Palette = Palette {
+    ink: 0xfff6fafd,
+    muted: 0xffc2cfdb,
+    accent: 0xff71dfc4,
+    line: 0x22d0e0ff,
+    active: 0x226bdfbf,
+    edge: 0x38e4f4ff,
+    wash: 0x19e3eeff,
+    hot: 0x1de3f1ff,
+    danger: 0xffff898d,
+    tint: [0xff292e35, 0xff212939, 0xff172936],
+};
+
+fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 
-struct Canvas {
+fn square((x, y): (i32, i32), size: i32) -> RECT {
+    rect(x - size / 2, y - size / 2, size, size)
+}
+
+fn inset(r: RECT, d: i32) -> RECT {
+    RECT {
+        left: r.left + d,
+        top: r.top + d,
+        right: r.right - d,
+        bottom: r.bottom - d,
+    }
+}
+
+struct Canvas<'a> {
+    layout: &'a Layout,
     dc: HDC,
-    scale: f64,
+    g: *mut GpGraphics,
+    p: &'static Palette,
 }
-impl Canvas {
-    fn px(&self, v: i32) -> i32 {
-        px(self.scale, v)
-    }
-    fn rect(&self, b: Box2) -> RECT {
-        RECT {
-            left: self.px(b.0),
-            top: self.px(b.1),
-            right: self.px(b.0 + b.2),
-            bottom: self.px(b.1 + b.3),
+
+impl Drop for Canvas<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDeleteGraphics(self.g);
         }
     }
-    fn color(rgb: u32) -> u32 {
-        rgb.swap_bytes() >> 8
+}
+
+impl Canvas<'_> {
+    fn px(&self, v: i32) -> i32 {
+        self.layout.px(v)
     }
 
-    fn fill(&self, b: Box2, color: u32) {
-        unsafe {
-            let brush = CreateSolidBrush(Self::color(color));
-            FillRect(self.dc, &self.rect(b), brush);
-            DeleteObject(brush);
-        }
-    }
-    fn round(&self, b: Box2, r: i32, color: u32) {
-        let rect = self.rect(b);
-        let x = rect.left;
-        let y = rect.top;
-        let d = self
-            .px(2 * r)
-            .min(rect.right - x)
-            .min(rect.bottom - y)
-            .max(1);
-        let right = rect.right - d;
-        let bottom = rect.bottom - d;
-        unsafe {
-            let mut g = null_mut();
-            let mut path = null_mut();
-            let mut brush = null_mut();
-            if GdipCreateFromHDC(self.dc, &mut g) != 0 {
-                return;
-            }
-            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-            if GdipCreatePath(FillModeAlternate, &mut path) == 0 {
-                for (left, top, angle) in [
-                    (x, y, 180.),
-                    (right, y, 270.),
-                    (right, bottom, 0.),
-                    (x, bottom, 90.),
-                ] {
-                    GdipAddPathArcI(path, left, top, d, d, angle, 90.);
-                }
-                GdipClosePathFigure(path);
-                if GdipCreateSolidFill(0xff000000 | color, &mut brush) == 0 {
-                    GdipFillPath(g, brush.cast(), path);
-                    GdipDeleteBrush(brush.cast());
-                }
-                GdipDeletePath(path);
-            }
-            GdipDeleteGraphics(g);
-        }
-    }
-    fn label(&self, text: &str, b: Box2, size: i32, color: u32, style: Style) {
-        let (face, weight, align) = match style {
-            Style::Symbol => ("Segoe MDL2 Assets", 400, DT_CENTER),
-            Style::Title => ("Segoe UI Semibold", 600, DT_LEFT),
-            Style::Bold => ("Microsoft YaHei UI", 600, DT_LEFT),
-            Style::Left => ("Microsoft YaHei UI", 400, DT_LEFT),
-            Style::Center => ("Microsoft YaHei UI", 400, DT_CENTER),
-            Style::Right => ("Microsoft YaHei UI", 400, DT_RIGHT),
+    fn label(&self, text: &str, mut r: RECT, size: i32, color: u32, align: u32, bold: bool) {
+        let face = match (text.is_ascii(), bold) {
+            (true, true) => "Segoe UI Semibold",
+            (true, false) => "Segoe UI",
+            _ => "Microsoft YaHei UI",
         };
         unsafe {
             let font = CreateFontW(
-                -self.px(size),
+                -self.px(size).max(1),
                 0,
                 0,
                 0,
-                weight,
+                if bold { 600 } else { 400 },
                 0,
                 0,
                 0,
@@ -177,13 +248,17 @@ impl Canvas {
                 0,
                 wide(face).as_ptr(),
             );
+            if font.is_null() {
+                return;
+            }
+            GdipFlush(self.g, FlushIntentionSync);
             let old = SelectObject(self.dc, font);
-            SetTextColor(self.dc, Self::color(color));
+            SetTextColor(self.dc, color.swap_bytes() >> 8);
             DrawTextW(
                 self.dc,
                 wide(text).as_ptr(),
                 -1,
-                &mut self.rect(b),
+                &mut r,
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align,
             );
             SelectObject(self.dc, old);
@@ -191,238 +266,378 @@ impl Canvas {
         }
     }
 
-    fn icon(&self, h: HICON, x: i32, y: i32, size: i32) {
+    fn icon(&self, icon: Option<&Icon>, r: RECT) -> bool {
+        let Some(icon) = icon.filter(|i| !i.handle().is_null()) else {
+            return false;
+        };
         unsafe {
+            if let Some((size, pixels)) = &icon.1 {
+                let mut bitmap = null_mut();
+                // PixelFormat32bppARGB from GdiplusPixelFormats.h.
+                const ARGB: i32 = 0x26200a;
+                if GdipCreateBitmapFromScan0(
+                    *size,
+                    *size,
+                    size * 4,
+                    ARGB,
+                    pixels.as_ptr().cast(),
+                    &mut bitmap,
+                ) == 0
+                {
+                    let status = GdipDrawImageRectI(
+                        self.g,
+                        bitmap.cast(),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                    );
+                    GdipDisposeImage(bitmap.cast());
+                    if status == 0 {
+                        return true;
+                    }
+                }
+            }
+            GdipFlush(self.g, FlushIntentionSync);
             DrawIconEx(
                 self.dc,
-                self.px(x),
-                self.px(y),
-                h,
-                self.px(size),
-                self.px(size),
+                r.left,
+                r.top,
+                icon.handle(),
+                r.right - r.left,
+                r.bottom - r.top,
                 0,
                 null_mut(),
                 DI_NORMAL,
+            ) != 0
+        }
+    }
+
+    fn header(&self, v: &View<'_>) {
+        let title = self.layout.area(Hit::Undo);
+        let cy = self.layout.center(Hit::Undo).1;
+        if let Some(msg) = v.toast {
+            let active = v.hover == Hit::Undo;
+            self.round(title, 12, if active { 0xff185449 } else { 0xff1e303f });
+            let x = title.right - self.px(57);
+            self.label(
+                msg,
+                RECT {
+                    left: title.left + self.px(10),
+                    right: x - self.px(5),
+                    ..title
+                },
+                12,
+                0xffffffff,
+                DT_LEFT,
+                false,
+            );
+            self.glyph(
+                "undo",
+                square((x + self.px(8), cy), self.px(15)),
+                0xff94f6de,
+            );
+            self.label(
+                "撤销",
+                RECT {
+                    left: x + self.px(20),
+                    ..title
+                },
+                12,
+                0xff94f6de,
+                DT_LEFT,
+                true,
+            );
+        } else {
+            let size = self.px(26);
+            self.icon(Some(&Icon::brand(size)), square((self.px(33), cy), size));
+            self.label(
+                if v.editing {
+                    "编辑面板"
+                } else {
+                    "MicaDeck"
+                },
+                RECT {
+                    left: self.px(54),
+                    ..title
+                },
+                16,
+                self.p.ink,
+                DT_LEFT,
+                true,
             );
         }
-    }
-    fn tool(&self, view: &View, t: Target, symbol: &str, size: i32) {
-        let b = t.area();
-        if view.active(t) {
-            self.round(b, 9, 0xdceae7);
-        }
-        self.label(
-            symbol,
-            b,
-            size,
-            if view.active(t) { ACCENT } else { MUTED },
-            Style::Symbol,
-        );
-    }
-
-    fn grid(&self, v: &View, cfg: &Config, icons: &[Icon; 16]) {
-        let empty = cfg.slots.iter().position(Option::is_none);
-        for (index, entry) in cfg.slots.iter().enumerate() {
-            let target = Target::Cell(index);
-            let b = target.area();
-            let Box2(x, y, _, _) = b;
-            let hot = v.active(target);
-            let bg = if v.pressed == Some(target) {
-                0xcceae1
-            } else if hot {
-                SOFT
-            } else if entry.is_some() {
-                WHITE
-            } else {
-                0xeff3f2
+        for hit in TOOLS {
+            let (glyph, size) = match hit {
+                Hit::Search => ("search", 17),
+                Hit::Edit if v.editing => ("check", 19),
+                Hit::Edit => ("plus", 19),
+                Hit::Pin => ("pin", 17),
+                Hit::Settings => ("settings", 17),
+                _ => ("close", 18),
             };
-            if v.focus == Some(target) {
-                self.round(b, 14, ACCENT);
-                self.round(Box2(x + 2, y + 2, 82, 76), 12, bg);
-            } else {
-                self.round(b, 14, bg);
-            }
-            if let Some(item) = entry {
-                let h = icons[index].0;
-                if !h.is_null() {
-                    self.icon(h, x + 25, y + 10, 36);
-                } else {
-                    self.round(Box2(x + 25, y + 10, 36, 36), 9, 0xe0ecea);
-                    self.label(
-                        "\u{e71d}",
-                        Box2(x + 25, y + 10, 36, 36),
-                        19,
-                        ACCENT,
-                        Style::Symbol,
-                    );
-                }
-                self.label(
-                    &item.name,
-                    Box2(x + 4, y + 50, 78, 22),
-                    13,
-                    if hot { ACCENT } else { TEXT },
-                    Style::Center,
-                );
-            } else {
-                let hint = empty == Some(index) || hot;
-                self.label(
-                    "\u{e710}",
-                    Box2(x, y + if hint { 9 } else { 20 }, 86, 40),
-                    18,
-                    if hint { ACCENT } else { 0x91a7a3 },
-                    Style::Symbol,
-                );
-                if hint {
-                    self.label(
-                        "添加应用",
-                        Box2(x, y + 50, 86, 22),
-                        13,
-                        ACCENT,
-                        Style::Center,
-                    );
-                }
-            }
+            self.tool(v, hit, glyph, size);
         }
-        self.fill(Box2(18, 405, 348, 1), LINE);
-        self.round(
-            Box2(22, 421, 8, 8),
-            4,
-            if cfg.enabled { 0x139678 } else { 0x889593 },
-        );
-        let state = if cfg.enabled {
-            format!("长按右键  {} ms", cfg.hold_ms)
-        } else {
-            "长按已暂停".into()
-        };
-        self.label(&state, Box2(38, 408, 170, 32), 12, MUTED, Style::Left);
-        self.label(
-            "右键编辑应用",
-            Box2(215, 408, 147, 32),
-            12,
-            MUTED,
-            Style::Right,
-        );
     }
 
-    fn settings(&self, v: &View, cfg: &Config) {
-        use Target::*;
-        for (i, (title, desc, button)) in [
-            ("长按右键", "暂停后可从托盘打开面板", Enable),
-            ("触发时间", "按住多少毫秒后打开", Faster),
-            ("移动容差", "超过此距离取消长按", Less),
-            ("本地诊断", "只记录运行状态和错误类型", Logs),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let y = SETTINGS_Y + 80 * i as i32;
-            let switch = matches!(button, Enable | Logs);
+    fn tool(&self, v: &View<'_>, hit: Hit, glyph: &str, size: i32) {
+        let r = self.layout.area(hit);
+        let active = match hit {
+            Hit::Edit => v.editing,
+            Hit::Pin => v.pinned,
+            Hit::Lock => v.config.locked.is_some(),
+            _ => false,
+        };
+        let color = if active {
+            self.round(r, 8, self.p.active);
+            self.p.accent
+        } else if v.hover == hit && hit == Hit::Close {
+            self.round(r, 8, 0x19fa3f48);
+            self.p.danger
+        } else if v.hover == hit {
+            self.round(r, 8, self.p.wash);
+            self.p.ink
+        } else {
+            self.p.muted
+        };
+        self.glyph(glyph, square(self.layout.center(hit), self.px(size)), color);
+    }
+
+    fn context(&self, v: &View<'_>, page: usize) {
+        let l = self.layout;
+        let r = l.area(Hit::Scene);
+        let (_, cy) = l.center(Hit::Scene);
+        let x = self.px(19);
+        self.round(
+            rect(x, l.divider(), l.width - 2 * x, self.px(1).max(1)),
+            0,
+            self.p.line,
+        );
+        if v.hover == Hit::Scene {
+            self.round(r, 8, self.p.wash);
+        }
+        let icon = square((self.px(31), cy), self.px(17));
+        if !self.icon(v.context_icon, icon) {
+            self.glyph(
+                match v.scene {
+                    Scene::Chrome => "globe",
+                    Scene::Excel => "sheet",
+                    Scene::Files => "folder",
+                    Scene::General => "grid",
+                },
+                icon,
+                self.p.accent,
+            );
+        }
+        let context = if v.context.is_empty() {
+            v.scene.name()
+        } else {
+            v.context
+        };
+        self.label(
+            context,
+            RECT {
+                left: self.px(46),
+                right: r.right - self.px(18),
+                ..r
+            },
+            13,
+            self.p.ink,
+            DT_LEFT,
+            true,
+        );
+        self.glyph(
+            "down",
+            square((r.right - self.px(10), cy), self.px(13)),
+            self.p.muted,
+        );
+        self.tool(
+            v,
+            Hit::Lock,
+            if v.config.locked.is_some() {
+                "lock"
+            } else {
+                "unlock"
+            },
+            14,
+        );
+        self.label(
+            v.scene.page_name(page),
+            RECT {
+                left: l.width / 2,
+                right: l.area(Hit::Prev).left - self.px(4),
+                ..r
+            },
+            12,
+            self.p.muted,
+            DT_RIGHT,
+            false,
+        );
+        self.tool(v, Hit::Prev, "left", 14);
+        self.tool(v, Hit::Next, "right", 14);
+    }
+
+    fn dots(&self, v: &View<'_>, lower: bool, page: usize) {
+        for i in 0..2 {
+            let hit = if lower {
+                Hit::Page(i)
+            } else {
+                Hit::GlobalPage(i)
+            };
+            let (cx, cy) = self.layout.center(hit);
+            let width = self.px(if i == page { 12 } else { 5 });
+            let height = self.px(5);
             self.round(
-                Box2(16, y, 352, 70),
-                14,
-                if switch && v.active(*button) {
-                    SOFT
+                rect(cx - width / 2, cy - height / 2, width, height),
+                4,
+                if page == i || v.hover == hit {
+                    self.p.accent
                 } else {
-                    WHITE
+                    self.p.muted & 0x59ffffff
                 },
             );
-            self.label(title, Box2(32, y + 10, 182, 24), 15, INK, Style::Bold);
-            self.label(desc, Box2(32, y + 35, 194, 24), 12, MUTED, Style::Left);
-            if switch {
-                let on = if i == 0 { cfg.enabled } else { cfg.diagnostics };
+        }
+    }
+
+    fn grid(&self, v: &View<'_>, lower: bool, page: usize) {
+        let l = self.layout;
+        let slots = v.config.slots(lower.then_some(v.scene));
+        for (j, entry) in slots[page * 8..page * 8 + 8].iter().enumerate() {
+            let i = j + if lower { 8 } else { 0 };
+            let hit = Hit::Cell(i);
+            let hot = v.hover == hit;
+            let source = v.dragging == Some(i);
+            let target = v.dragging.is_some() && hot && !source;
+            if entry.is_none() && !v.editing && !hot {
+                continue;
+            }
+            let r = l.area(hit);
+            let (cx, cy) = l.center(hit);
+            if target {
+                self.round(r, 15, self.p.accent);
                 self.round(
-                    Box2(303, y + 23, 46, 24),
-                    12,
-                    if on { ACCENT } else { 0x98a7a5 },
+                    inset(r, self.px(2)),
+                    13,
+                    if v.config.dark {
+                        0xff24494a
+                    } else {
+                        0xffdaf5ee
+                    },
                 );
-                self.round(Box2(if on { 328 } else { 306 }, y + 26, 18, 18), 9, WHITE);
-            } else {
-                let (up, value) = if i == 1 {
-                    (Slower, format!("{} ms", cfg.hold_ms))
-                } else {
-                    (More, format!("{} px", cfg.tolerance))
-                };
-                for (t, s) in [(*button, "\u{e738}"), (up, "\u{e710}")] {
-                    self.round(t.area(), 9, BG);
-                    self.tool(v, t, s, 13);
+            } else if hot && !source {
+                self.round(r, 15, self.p.edge);
+                self.round(inset(r, self.px(1)), 14, self.p.hot);
+            } else if v.editing || source {
+                self.round(r, 15, self.p.wash);
+            }
+            let size = if l.compact { 34 } else { 40 };
+            let center_y = cy - if l.labels { self.px(12) } else { 0 };
+            let label_y = cy + self.px(if l.compact { 21 } else { 24 });
+            let name = if let Some(item) = entry {
+                let raised = hot && !source;
+                let icon = square(
+                    (cx, center_y - i32::from(raised) * self.px(1)),
+                    self.px(size + 2 * i32::from(raised)),
+                );
+                if !self.icon(v.icons.get(&item.id), icon) {
+                    self.tile(
+                        icon,
+                        match &item.kind {
+                            Kind::Builtin(id) => id.as_str(),
+                            Kind::App(_) => "app",
+                        },
+                    );
                 }
-                self.label(&value, Box2(256, y + 20, 64, 34), 13, TEXT, Style::Center);
+                &item.name
+            } else {
+                self.outline(inset(r, self.px(1)), 14, self.p.accent & 0x88ffffff);
+                self.glyph("plus", square((cx, center_y), self.px(24)), self.p.accent);
+                "添加动作"
+            };
+            if l.labels {
+                let h = self.px(20);
+                self.label(
+                    name,
+                    rect(r.left, label_y - h / 2, r.right - r.left, h),
+                    13,
+                    if entry.is_some() {
+                        self.p.ink
+                    } else {
+                        self.p.accent
+                    },
+                    DT_CENTER,
+                    false,
+                );
+            }
+            if source {
+                self.round(
+                    r,
+                    15,
+                    if v.config.dark {
+                        0xaa212939
+                    } else {
+                        0xaaeef6f9
+                    },
+                );
             }
         }
-        self.fill(Box2(18, 405, 348, 1), LINE);
-        self.label(
-            "更改自动保存至本机",
-            Box2(22, 408, 250, 32),
-            12,
-            MUTED,
-            Style::Left,
-        );
-        self.label("v0.1.0", Box2(274, 408, 88, 32), 12, MUTED, Style::Right);
+        self.dots(v, lower, page);
+    }
+
+    fn panel(&self, v: &View<'_>) {
+        let page = v.config.pages[v.scene.index()].min(1);
+        self.background();
+        self.header(v);
+        self.grid(v, false, v.config.global_page.min(1));
+        self.context(v, page);
+        self.grid(v, true, page);
     }
 }
-enum Style {
-    Symbol,
-    Title,
-    Bold,
-    Left,
-    Center,
-    Right,
-}
 
-pub struct Frame<'a> {
-    pub view: &'a View,
-    pub cfg: &'a Config,
-    pub icons: &'a [Icon; 16],
-    pub mark: HICON,
-    pub scale: f64,
-}
-
-impl Frame<'_> {
-    /// Destination is either a BeginPaint DC or the caller-provided print DC.
-    pub unsafe fn draw(&self, hwnd: HWND, dest: HDC) {
-        let mut r = std::mem::zeroed();
-        GetClientRect(hwnd, &mut r);
-        if r.right <= 0 || r.bottom <= 0 {
-            return;
-        }
-        let dc = CreateCompatibleDC(dest);
-        let bitmap = CreateCompatibleBitmap(dest, r.right, r.bottom);
-        if dc.is_null() || bitmap.is_null() {
-            if !dc.is_null() {
-                DeleteDC(dc);
-            }
-            if !bitmap.is_null() {
-                DeleteObject(bitmap);
-            }
-            return;
-        }
-        let old = SelectObject(dc, bitmap);
-        SetBkMode(dc, TRANSPARENT as i32);
-        let c = Canvas {
-            dc,
-            scale: self.scale,
-        };
-        c.fill(Box2(0, 0, WIDTH, HEIGHT), BG);
-        if self.view.settings {
-            c.tool(self.view, Target::Back, "\u{e72b}", 16);
-            c.label("面板设置", Box2(60, 10, 190, 40), 17, INK, Style::Bold);
-            c.settings(self.view, self.cfg);
-        } else {
-            c.icon(self.mark, 20, 17, 26);
-            c.label(
-                "Kris Quick Panel",
-                Box2(56, 10, 225, 40),
-                18,
-                INK,
-                Style::Title,
-            );
-            c.tool(self.view, Target::Gear, "\u{e713}", 17);
-            c.grid(self.view, self.cfg, self.icons);
-        }
-        c.tool(self.view, Target::Close, "\u{e711}", 14);
-        BitBlt(dest, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
+/// Draws one frame, including WM_PRINTCLIENT snapshots, without retaining caller handles.
+/// # Safety
+/// `dest` is a writable HDC on the UI thread with GDI+ initialized.
+pub unsafe fn draw(dest: HDC, layout: &Layout, view: &View<'_>) {
+    if dest.is_null() {
+        return;
+    }
+    let dc = CreateCompatibleDC(dest);
+    if dc.is_null() {
+        return;
+    }
+    let bitmap = CreateCompatibleBitmap(dest, layout.width, layout.height);
+    if bitmap.is_null() {
         DeleteDC(dc);
+        return;
     }
+    let old = SelectObject(dc, bitmap);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let mut g = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) == 0 {
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+        {
+            let canvas = Canvas {
+                layout,
+                dc,
+                g,
+                p: if view.config.dark { &NIGHT } else { &DAY },
+            };
+            canvas.panel(view);
+        }
+        BitBlt(dest, 0, 0, layout.width, layout.height, dc, 0, 0, SRCCOPY);
+    }
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+/// # Safety
+/// Call only from WM_PAINT for the live panel window on its UI thread.
+pub unsafe fn paint(hwnd: HWND, layout: &Layout, view: &View<'_>) {
+    let mut ps = std::mem::zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    draw(dc, layout, view);
+    EndPaint(hwnd, &ps);
 }

@@ -1,12 +1,18 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for file in ["app.rc", "app.manifest", "assets/kris.ico"] {
+    for file in [
+        "app.rc",
+        "tools.rc",
+        "dialogs.rc",
+        "app.manifest",
+        "assets/micadeck.ico",
+    ] {
         println!("cargo:rerun-if-changed={file}");
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
-    let resource = out.join(if msvc { "kris.res" } else { "kris.o" });
+    let resource = out.join(if msvc { "micadeck.res" } else { "micadeck.o" });
     let status = if msvc {
         Command::new("rc.exe")
             .args(["/nologo", "/fo"])

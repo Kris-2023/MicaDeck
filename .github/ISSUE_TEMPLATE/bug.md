@@ -8,7 +8,7 @@ title: "[Bug] "
 
 ## 环境
 
-- Kris Quick Panel 版本或提交号
+- MicaDeck 版本或提交号
 - Windows 版本、显示器数量和各屏幕缩放比例
 - 涉及的应用、鼠标设备及其他手势工具
 

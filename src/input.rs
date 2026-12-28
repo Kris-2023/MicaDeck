@@ -25,6 +25,7 @@ use windows_sys::Win32::{
 
 pub const WM_SHOW_PANEL: u32 = WM_APP + 7;
 pub const WM_DISMISS_PANEL: u32 = WM_APP + 11;
+pub const WM_SLIDE_END: u32 = WM_APP + 14;
 const CONFIGURE: u32 = WM_APP + 8;
 const BUSY: u32 = WM_APP + 9;
 const REPLAY: usize = 0x4b515052;
@@ -130,7 +131,7 @@ impl Hook {
         let target = hwnd as usize;
         let (tx, rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
-            .name("kqp-mouse".into())
+            .name("micadeck-mouse".into())
             .spawn(move || unsafe {
                 // Force creation of our message queue before publishing its ID.
                 let mut message: MSG = zeroed();
@@ -300,7 +301,16 @@ impl Worker {
         }
         match action {
             Action::Pass => false,
-            Action::Eat => true,
+            Action::Eat => {
+                if let Event::Up((x, y)) = event {
+                    if !chord() {
+                        unsafe {
+                            PostMessageW(self.target, WM_SLIDE_END, x as usize, y as isize);
+                        }
+                    }
+                }
+                true
+            }
             Action::Arm(delay) => {
                 self.timer = unsafe { SetTimer(null_mut(), 0, delay.as_millis() as u32, None) };
                 if self.timer == 0 {

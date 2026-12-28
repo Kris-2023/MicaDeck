@@ -44,6 +44,6 @@ jobs:
       - name: Upload Windows executable
         uses: actions/upload-artifact@v7
         with:
-          name: kris-quick-panel-windows-x64
-          path: target/release/kris-quick-panel.exe
+          name: micadeck-windows-x64
+          path: target/release/micadeck.exe
           if-no-files-found: error

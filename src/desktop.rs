@@ -1,13 +1,12 @@
 use crate::{
-    config::{validate_path, Entry},
-    layout::{place, Box2, Placement},
+    config::{validate_path, Kind},
     wide, TITLE,
 };
 use std::ffi::OsString;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -22,13 +21,80 @@ use windows_sys::Win32::{
 
 pub const TRAY_EVENT: u32 = WM_APP + 1;
 
+// Tooltips are owned by the popup. Keep the UTF-16 strings alive until their
+// corresponding native tools are removed or their owner is destroyed.
+pub struct Hints {
+    owner: HWND,
+    hwnd: HWND,
+    data: Vec<(RECT, Vec<u16>)>,
+}
+impl Hints {
+    pub unsafe fn new(owner: HWND) -> Self {
+        use windows_sys::Win32::UI::Controls::*;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            TOOLTIPS_CLASSW,
+            null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            0,
+            0,
+            0,
+            0,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        Self {
+            owner,
+            hwnd,
+            data: Vec::new(),
+        }
+    }
+    pub fn refresh(&mut self, mut next: Vec<(RECT, Vec<u16>)>) {
+        use windows_sys::Win32::UI::Controls::*;
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let mut info = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                hwnd: self.owner,
+                uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
+                ..zeroed()
+            };
+            for index in 0..self.data.len() {
+                info.uId = index + 1;
+                SendMessageW(
+                    self.hwnd,
+                    TTM_DELTOOLW,
+                    0,
+                    (&info as *const TTTOOLINFOW) as isize,
+                );
+            }
+            for (i, (rect, label)) in next.iter_mut().enumerate() {
+                info.rect = *rect;
+                info.lpszText = label.as_mut_ptr();
+                info.uId = i + 1;
+                SendMessageW(
+                    self.hwnd,
+                    TTM_ADDTOOLW,
+                    0,
+                    (&info as *const TTTOOLINFOW) as isize,
+                );
+            }
+        }
+        self.data = next;
+    }
+}
+
 pub unsafe fn cursor() -> POINT {
     let mut pt = zeroed();
     GetCursorPos(&mut pt);
     pt
 }
 
-pub unsafe fn placement(at: POINT) -> Placement {
+pub unsafe fn placement(at: POINT) -> (RECT, u32) {
     let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
     let mut info: MONITORINFO = zeroed();
     info.cbSize = size_of::<MONITORINFO>() as _;
@@ -36,17 +102,16 @@ pub unsafe fn placement(at: POINT) -> Placement {
     let mut y = 96;
     GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
     let work = if GetMonitorInfoW(monitor, &mut info) != 0 {
-        let rc = info.rcWork;
-        Box2(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+        info.rcWork
     } else {
-        Box2(
-            0,
-            0,
-            GetSystemMetrics(SM_CXSCREEN),
-            GetSystemMetrics(SM_CYSCREEN),
-        )
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
     };
-    place(work, (at.x, at.y), dpi)
+    (work, dpi)
 }
 
 pub unsafe fn tray(hwnd: HWND, hicon: HICON, message: u32, enabled: bool) -> bool {
@@ -58,9 +123,9 @@ pub unsafe fn tray(hwnd: HWND, hicon: HICON, message: u32, enabled: bool) -> boo
     data.uCallbackMessage = TRAY_EVENT;
     data.hIcon = hicon;
     let tip = wide(if enabled {
-        "Kris Quick Panel · 长按右键打开"
+        "MicaDeck · 长按右键打开"
     } else {
-        "Kris Quick Panel · 长按已暂停"
+        "MicaDeck · 长按已暂停"
     });
     data.szTip[..tip.len()].copy_from_slice(&tip);
     Shell_NotifyIconW(message, &data) != 0
@@ -102,10 +167,10 @@ pub unsafe fn error(hwnd: HWND, text: &str) {
     );
 }
 
-pub unsafe fn pick(hwnd: HWND) -> Result<Option<Entry>, String> {
+pub unsafe fn pick(hwnd: HWND) -> Result<Option<(String, Kind)>, String> {
     let mut picker: OPENFILENAMEW = zeroed();
     let mut buf = vec![0u16; 32768];
-    let filter = wide("应用程序 (*.exe)\0*.exe\0");
+    let filter = wide("应用或快捷方式 (*.exe, *.lnk)\0*.exe;*.lnk\0");
     let title = wide("添加本机应用");
     picker.lStructSize = size_of::<OPENFILENAMEW>() as _;
     picker.hwndOwner = hwnd;
@@ -114,6 +179,7 @@ pub unsafe fn pick(hwnd: HWND) -> Result<Option<Entry>, String> {
     picker.lpstrFile = buf.as_mut_ptr();
     picker.nMaxFile = buf.len() as _;
     picker.Flags = OFN_EXPLORER
+        | OFN_NODEREFERENCELINKS
         | OFN_FILEMUSTEXIST
         | OFN_PATHMUSTEXIST
         | OFN_NOCHANGEDIR
@@ -128,7 +194,10 @@ pub unsafe fn pick(hwnd: HWND) -> Result<Option<Entry>, String> {
     let len = buf.iter().position(|u| *u == 0).unwrap_or(buf.len());
     let path = PathBuf::from(OsString::from_wide(&buf[..len]));
     if !validate_path(&path) {
-        return Err("请选择本机磁盘上的 .exe 程序，暂不支持网络路径和链接目录。".into());
+        return Err(
+            "请选择本机磁盘上的 .exe 程序或指向本机程序的快捷方式，暂不支持网络路径和链接目录。"
+                .into(),
+        );
     }
     let name = path
         .file_stem()
@@ -136,7 +205,7 @@ pub unsafe fn pick(hwnd: HWND) -> Result<Option<Entry>, String> {
         .to_string_lossy()
         .trim()
         .to_owned();
-    Ok(Some(Entry { name, path }))
+    Ok(Some((name, Kind::App(path))))
 }
 
 pub unsafe fn rename(hwnd: HWND, old: &str) -> Result<Option<String>, String> {
@@ -201,19 +270,56 @@ unsafe extern "system" fn name_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
     }
 }
 
-pub fn launch(entry: &Entry) -> Result<(), String> {
-    if !validate_path(&entry.path) {
-        return Err(format!(
-            "找不到本机程序「{}」。请右键点击图标并选择“替换应用”。",
-            entry.name
-        ));
+pub fn launch(path: &std::path::Path) -> Result<(), String> {
+    if !validate_path(path) {
+        return Err("找不到有效的本机应用，请右键图标重新选择。".into());
     }
-    // No shell, command line parsing, elevation or custom arguments.
-    let mut cmd = std::process::Command::new(&entry.path);
-    if let Some(folder) = entry.path.parent() {
+    if path
+        .extension()
+        .is_some_and(|v| v.eq_ignore_ascii_case("lnk"))
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let file: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide("open").as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            ) as isize
+        } <= 32
+        {
+            return Err("无法打开此快捷方式。".into());
+        }
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new(path);
+    if let Some(folder) = path.parent() {
         cmd.current_dir(folder);
     }
-    cmd.spawn()
-        .map_err(|e| format!("无法启动「{}」\n{e}", entry.name))?;
+    cmd.spawn().map_err(|e| format!("无法启动应用\n{e}"))?;
     Ok(())
+}
+
+pub unsafe fn dropped(handle: HDROP) -> Result<(POINT, PathBuf), String> {
+    let mut pt = POINT { x: 0, y: 0 };
+    let mut file = vec![0u16; 32768];
+    let one = DragQueryFileW(handle, u32::MAX, std::ptr::null_mut(), 0) == 1;
+    let inside = DragQueryPoint(handle, &mut pt) != 0;
+    let count = DragQueryFileW(handle, 0, file.as_mut_ptr(), file.len() as u32);
+    DragFinish(handle);
+    let path = PathBuf::from(OsString::from_wide(&file[..count.min(32767) as usize]));
+    if !one || !inside || !validate_path(&path) {
+        return Err("请一次拖入一个本机应用 (.exe) 或指向本机应用的快捷方式 (.lnk)。".into());
+    }
+    Ok((pt, path))
+}
+
+pub unsafe fn rounded(hwnd: HWND, w: i32, h: i32, diameter: i32) {
+    let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter);
+    if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+        DeleteObject(region);
+    }
 }

@@ -1,0 +1,48 @@
+// The Rust dialog procedure supplies Unicode labels and examples.
+// One editable URL, a read-only preview, status, explicit copy and close.
+201 DIALOGEX 0, 0, 300, 212
+STYLE 0x80C808C0
+CAPTION "MicaDeck"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "URL", 300, 12, 10, 276, 12
+    EDITTEXT 310, 12, 24, 276, 50, 0x00A11044
+    LTEXT "Preview", 302, 12, 83, 276, 12
+    EDITTEXT 312, 12, 97, 276, 50, 0x00A10844
+    LTEXT "", 303, 12, 153, 276, 26, 0x80
+    PUSHBUTTON "Copy", 320, 148, 182, 72, 20
+    PUSHBUTTON "Close", 2, 226, 182, 62, 20
+END
+
+// Shared field IDs for length and width, or price and discount.
+202 DIALOGEX 0, 0, 258, 156
+STYLE 0x80C808C0
+CAPTION "MicaDeck"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "Length", 300, 12, 10, 112, 12
+    EDITTEXT 310, 12, 24, 112, 18, 0x00810080
+    LTEXT "Width", 301, 134, 10, 112, 12
+    EDITTEXT 311, 134, 24, 112, 18, 0x00810080
+    LTEXT "Preview", 302, 12, 52, 234, 12
+    EDITTEXT 312, 12, 66, 234, 18, 0x00810880
+    LTEXT "", 303, 12, 91, 234, 28, 0x80
+    PUSHBUTTON "Copy", 320, 106, 126, 72, 20
+    PUSHBUTTON "Close", 2, 184, 126, 62, 20
+END
+
+203 DIALOGEX 0, 0, 258, 156
+STYLE 0x80C808C0
+CAPTION "MicaDeck"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "Price", 300, 12, 10, 112, 12
+    EDITTEXT 310, 12, 24, 112, 18, 0x00810080
+    LTEXT "Discount", 301, 134, 10, 112, 12
+    EDITTEXT 311, 134, 24, 112, 18, 0x00810080
+    LTEXT "Preview", 302, 12, 52, 234, 12
+    EDITTEXT 312, 12, 66, 234, 18, 0x00810880
+    LTEXT "", 303, 12, 91, 234, 28, 0x80
+    PUSHBUTTON "Copy", 320, 106, 126, 72, 20
+    PUSHBUTTON "Close", 2, 184, 126, 62, 20
+END

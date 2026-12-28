@@ -1,4 +1,4 @@
-Kris Quick Panel 0.1.0
+MicaDeck 0.2.0
 Original code, documentation and icon: MIT OR Apache-2.0.
 The launcher reads other applications' icons locally. None of those icons are bundled.
 Dependency versions are pinned in Cargo.lock. The applicable MIT notices and Unicode terms follow.

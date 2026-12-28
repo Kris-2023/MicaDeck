@@ -1,6 +1,6 @@
-//! Run on an interactive Windows desktop with no existing instance:
+//! Run on an interactive Windows desktop with no existing MicaDeck instance:
 //! cargo test --test desktop -- --ignored
-//! Set KQP_CAPTURE_DIR to save panel.png and settings.png. No desktop capture.
+//! Set KQP_CAPTURE_DIR for client-area PNGs. Messages target only the child PID.
 #![cfg(windows)]
 
 use serde_json::{json, Value};
@@ -37,12 +37,7 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
 }
 
 fn find_panel() -> HWND {
-    unsafe {
-        FindWindowW(
-            wide("KrisQuickPanel.Main.1").as_ptr(),
-            wide("Kris Quick Panel").as_ptr(),
-        )
-    }
+    unsafe { FindWindowW(wide("MicaDeck.Main.2").as_ptr(), wide("MicaDeck").as_ptr()) }
 }
 
 struct Sandbox(PathBuf);
@@ -97,16 +92,19 @@ fn build_probe(root: &Path) -> PathBuf {
 
 fn seed_config(root: &Path) -> PathBuf {
     let mut slots = vec![Value::Null; 16];
-    slots[0] = json!({"name": "启动测试", "path": build_probe(root)});
+    let probe = build_probe(root);
+    slots[0] = json!({"name": "启动测试", "path": probe});
+    // A failed drag should never open another program.
+    slots[1] = json!({"name":"拖动测试", "path": probe});
+    slots[15] = json!({"name":"跨页保留","path":probe});
     let windows = PathBuf::from(env::var_os("SystemRoot").unwrap());
-    for (slot, (name, rel)) in slots[1..].iter_mut().zip([
+    for (slot, (name, rel)) in slots[2..8].iter_mut().zip([
         ("文件管理", "explorer.exe"),
         ("记事本", r"System32\notepad.exe"),
         ("计算器", r"System32\calc.exe"),
         ("画图", r"System32\mspaint.exe"),
         ("任务管理器", r"System32\Taskmgr.exe"),
         ("截图工具", r"System32\SnippingTool.exe"),
-        ("字符映射表", r"System32\charmap.exe"),
     ]) {
         let path = windows.join(rel);
         if path.is_file() {
@@ -134,17 +132,20 @@ struct Panel {
 
 impl Panel {
     fn owned(&self) -> bool {
+        self.owns(self.hwnd)
+    }
+    fn owns(&self, hwnd: HWND) -> bool {
         let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(self.hwnd, &mut pid) };
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         pid == self.child.id()
     }
 
     fn start(root: &Path, event: &str) -> Self {
         assert!(
             find_panel().is_null(),
-            "Close the existing Kris Quick Panel instance before testing."
+            "Close the existing MicaDeck instance before testing."
         );
-        let child = Command::new(env!("CARGO_BIN_EXE_kris-quick-panel"))
+        let child = Command::new(env!("CARGO_BIN_EXE_micadeck"))
             .env("APPDATA", root)
             .env("KQP_TEST_EVENT", event)
             .current_dir(root)
@@ -172,12 +173,22 @@ impl Panel {
         }
     }
 
-    fn send(&self, msg: u32, wp: usize, lp: isize) {
-        assert!(self.owned(), "Lost test process window");
-        let sent = unsafe {
-            SendMessageTimeoutW(self.hwnd, msg, wp, lp, SMTO_ABORTIFHUNG, 3000, null_mut())
-        };
+    fn send_to(&self, hwnd: HWND, msg: u32, wp: usize, lp: isize) -> usize {
+        assert!(self.owns(hwnd), "Lost the test window");
+        let mut result = 0;
+        let sent =
+            unsafe { SendMessageTimeoutW(hwnd, msg, wp, lp, SMTO_ABORTIFHUNG, 5000, &mut result) };
         assert_ne!(sent, 0, "Window did not process message {msg:#x}");
+        result
+    }
+
+    fn send(&self, msg: u32, wp: usize, lp: isize) {
+        self.send_to(self.hwnd, msg, wp, lp);
+    }
+
+    fn post(&self, hwnd: HWND, msg: u32, wp: usize, lp: isize) {
+        assert!(self.owns(hwnd), "Lost the test window");
+        assert_ne!(unsafe { PostMessageW(hwnd, msg, wp, lp) }, 0);
     }
 
     fn visible(&self, expected: bool) {
@@ -185,28 +196,141 @@ impl Panel {
         assert_eq!(unsafe { IsWindowVisible(self.hwnd) } != 0, expected);
     }
 
-    fn size(&self) -> (i32, i32) {
+    fn show(&self) {
+        if unsafe { IsWindowVisible(self.hwnd) } == 0 {
+            self.send(SHOW, 300, 280);
+        }
         self.visible(true);
+    }
+
+    fn size(&self, hwnd: HWND) -> (i32, i32) {
+        assert!(self.owns(hwnd));
+        assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
         let mut r: RECT = unsafe { mem::zeroed() };
-        assert_ne!(unsafe { GetClientRect(self.hwnd, &mut r) }, 0);
+        assert_ne!(unsafe { GetClientRect(hwnd, &mut r) }, 0);
         assert!(r.right > 0 && r.bottom > 0);
         (r.right, r.bottom)
     }
 
+    fn point(&self, x: i32, y: i32) -> isize {
+        let (w, h) = self.size(self.hwnd);
+        packed(x * w / 394, y * h / 485)
+    }
+
     fn click(&self, x: i32, y: i32) {
-        let (w, h) = self.size();
-        let point = ((x * w / 384) | ((y * h / 444) << 16)) as isize;
-        self.send(WM_LBUTTONDOWN, 1, point);
-        self.send(WM_LBUTTONUP, 0, point);
+        let pt = self.point(x, y);
+        self.send(WM_LBUTTONDOWN, 1, pt);
+        self.send(WM_LBUTTONUP, 0, pt);
+    }
+
+    fn wheel(&self, y: i32, delta: i16) {
+        let (w, h) = self.size(self.hwnd);
+        let mut pt = POINT {
+            x: w / 2,
+            y: y * h / 485,
+        };
+        assert_ne!(unsafe { ClientToScreen(self.hwnd, &mut pt) }, 0);
+        self.send(
+            WM_MOUSEWHEEL,
+            (delta as u16 as usize) << 16,
+            packed(pt.x, pt.y),
+        );
+    }
+
+    fn open_modal(&self, x: i32, title: &str) -> HWND {
+        // Post both edges. A modal DialogBox nested in a synchronous click would
+        // prevent the test thread from driving the dialog that needs to close.
+        let pt = self.point(x, 31);
+        self.post(self.hwnd, WM_LBUTTONDOWN, 1, pt);
+        self.post(self.hwnd, WM_LBUTTONUP, 0, pt);
+        self.dialog(title)
+    }
+
+    fn dialog(&self, title: &str) -> HWND {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let dlg = unsafe { FindWindowW(wide("#32770").as_ptr(), wide(title).as_ptr()) };
+            if !dlg.is_null() && self.owns(dlg) && unsafe { IsWindowVisible(dlg) } != 0 {
+                return dlg;
+            }
+            assert!(Instant::now() < deadline, "No child dialog {title}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn setting_click(&self, dlg: HWND, x: i32, y: i32) {
+        let (w, h) = self.size(dlg);
+        let pt = packed(x * w / 686, y * h / 488);
+        self.send_to(dlg, WM_LBUTTONDOWN, 1, pt);
+        self.send_to(dlg, WM_LBUTTONUP, 0, pt);
+    }
+
+    fn control(&self, dlg: HWND, id: i32) -> HWND {
+        assert!(self.owns(dlg));
+        let control = unsafe { GetDlgItem(dlg, id) };
+        assert!(self.owns(control), "Missing child control {id}");
+        control
+    }
+
+    fn text(&self, dlg: HWND, id: i32) -> String {
+        let mut buf = [0u16; 512];
+        let n = self.send_to(
+            self.control(dlg, id),
+            WM_GETTEXT,
+            buf.len(),
+            buf.as_mut_ptr() as isize,
+        );
+        String::from_utf16_lossy(&buf[..n])
+    }
+
+    fn set_text(&self, dlg: HWND, id: i32, text: &str) {
+        // Replace the selected text as an edit. WM_SETTEXT on multiline edits
+        // does not notify the dialog of a user change.
+        use windows_sys::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
+        let field = self.control(dlg, id);
+        self.send_to(field, EM_SETSEL, 0, -1);
+        self.send_to(field, EM_REPLACESEL, 0, wide(text).as_ptr() as isize);
+        assert_eq!(self.text(dlg, id), text);
+    }
+
+    fn close_modal(&self, dlg: HWND) {
+        self.post(dlg, WM_CLOSE, 0, 0);
+        self.wait_closed(dlg);
+    }
+
+    fn wait_closed(&self, dlg: HWND) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.owns(dlg) {
+            assert!(Instant::now() < deadline, "Dialog did not close");
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.send(WM_NULL, 0, 0);
+    }
+
+    fn finish(mut self) {
+        self.post(self.hwnd, QUIT, 0, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            assert!(Instant::now() < deadline, "Panel did not exit cleanly");
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn capture(&self, name: &str) {
+        self.capture_window(self.hwnd, name);
+    }
+
+    fn capture_window(&self, hwnd: HWND, name: &str) {
         let Some(dir) = env::var_os("KQP_CAPTURE_DIR").map(PathBuf::from) else {
             return;
         };
         fs::create_dir_all(&dir).unwrap();
         let file = wide(dir.join(name));
-        let (w, h) = self.size();
+        let (w, h) = self.size(hwnd);
         // PrintWindow is exposed under Win32_Storage_Xps in windows-sys.
         #[link(name = "user32")]
         extern "system" {
@@ -225,8 +349,10 @@ impl Panel {
             let dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             assert!(!dc.is_null() && !dib.is_null() && !bits.is_null());
             let old = SelectObject(dc, dib);
-            let printed = PrintWindow(self.hwnd, dc, 1); // PW_CLIENTONLY
+            let printed = PrintWindow(hwnd, dc, 1); // PW_CLIENTONLY
             GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize);
+            let painted = pixels.iter().any(|p| *p != pixels[0]);
             SelectObject(dc, old);
             DeleteDC(dc);
             let mut input: GdiplusStartupInput = mem::zeroed();
@@ -247,6 +373,7 @@ impl Panel {
             GdiplusShutdown(token);
             DeleteObject(dib);
             assert_ne!(printed, 0, "PrintWindow failed");
+            assert!(painted, "Blank client area in {name}");
             assert_eq!(saved, 0, "PNG save failed");
         }
     }
@@ -269,8 +396,143 @@ impl Drop for Panel {
     }
 }
 
+fn packed(x: i32, y: i32) -> isize {
+    ((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize
+}
+
+fn read_config(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn await_saved(path: &Path, key: &str, condition: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let cfg = read_config(path);
+        if condition(&cfg) {
+            return cfg;
+        }
+        assert!(Instant::now() < deadline, "Did not persist {key}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn first_run(root: &Path, id: &str) {
+    fs::create_dir(root).unwrap();
+    let path = root.join(r"MicaDeck\config.json");
+    let fresh = Panel::start(root, id);
+    let default = read_config(&path);
+    assert_eq!(default["schema_version"], 2);
+    assert_eq!(default["hold_ms"], 350);
+    assert_eq!(default["enabled"], true);
+    assert_eq!(default["slide"], false);
+    assert_eq!(default["global"].as_array().unwrap().len(), 16);
+    assert_eq!(default["scenes"].as_array().unwrap().len(), 4);
+    assert!(!path.with_file_name("config.v1.backup.json").exists());
+    fresh.capture("first-run.png");
+
+    let dlg = fresh.open_modal(330, "MicaDeck 设置");
+    fresh.setting_click(dlg, 493, 112);
+    fresh.capture_window(dlg, "settings.png");
+    fresh.setting_click(dlg, 86, 136);
+    fresh.setting_click(dlg, 620, 108);
+    fresh.capture_window(dlg, "settings-dark.png");
+    assert_eq!(
+        read_config(&path),
+        default,
+        "Settings must be staged until close"
+    );
+    fresh.close_modal(dlg);
+    let mut saved = await_saved(&path, "settings", |cfg| {
+        cfg["hold_ms"] == 400 && cfg["dark"] == true
+    });
+    assert_eq!(saved["global"], default["global"]);
+    fresh.show();
+    fresh.capture("panel-dark.png");
+    fresh.finish();
+
+    // Seed a browser scene without activating, opening, or addressing any real browser.
+    saved["locked"] = json!("chrome");
+    saved["pages"] = json!([0, 1, 0, 0]);
+    saved["dark"] = json!(false);
+    fs::write(&path, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+    let commerce = Panel::start(root, id);
+    commerce.capture("commerce.png");
+    assert_eq!(read_config(&path), saved);
+    // Open both local tools from their actual slots. Never write to the clipboard.
+    for (x, y, title) in [(243, 329, "清理链接"), (150, 413, "单位换算")] {
+        let pt = commerce.point(x, y);
+        commerce.post(commerce.hwnd, WM_LBUTTONDOWN, 1, pt);
+        commerce.post(commerce.hwnd, WM_LBUTTONUP, 0, pt);
+        let d = commerce.dialog(title);
+        if title == "清理链接" {
+            commerce.set_text(
+                d,
+                310,
+                "https://shop.example/p?a=1&utm_term=z&variant=7&a=2#blue",
+            );
+            assert_eq!(
+                commerce.text(d, 312),
+                "https://shop.example/p?a=1&variant=7&a=2#blue"
+            );
+            commerce.capture_window(d, "clean.png");
+            commerce.set_text(d, 310, "https://shop.example/p?sig=abc&utm_term=z");
+            assert!(commerce.text(d, 312).is_empty());
+        } else {
+            assert_eq!(commerce.text(d, 312), "121.92 × 60.96 cm");
+            commerce.set_text(d, 310, "36");
+            assert_eq!(commerce.text(d, 312), "91.44 × 60.96 cm");
+            commerce.capture_window(d, "dimensions.png");
+        }
+        commerce.close_modal(d);
+        commerce.show();
+    }
+    commerce.click(298, 31);
+    commerce.send(WM_ACTIVATE, WA_INACTIVE as usize, 0);
+    commerce.visible(true);
+    commerce.click(298, 31);
+    assert_eq!(
+        read_config(&path)["locked"],
+        "chrome",
+        "Pin must not change the scenario lock"
+    );
+    commerce.wheel(96, -120);
+    let global = await_saved(&path, "global page", |cfg| cfg["global_page"] == 1);
+    assert_eq!(global["pages"], json!([0, 1, 0, 0]));
+    commerce.wheel(320, 120);
+    let lower = await_saved(&path, "scene page", |cfg| {
+        cfg["pages"] == json!([0, 0, 0, 0])
+    });
+    assert_eq!(lower["global_page"], 1);
+    assert_eq!(lower["global"], default["global"]);
+    commerce.finish();
+    let reopened = Panel::start(root, id);
+    assert_eq!(read_config(&path), lower);
+    reopened.finish();
+}
+
+fn search_and_calculate(panel: &Panel) {
+    let search = panel.open_modal(235, "MicaDeck · 搜索");
+    panel.set_text(search, 301, "价格计算");
+    let list = panel.control(search, 302);
+    assert!(panel.send_to(list, LB_GETCOUNT, 0, 0) > 0);
+    assert_eq!(panel.send_to(list, LB_GETCURSEL, 0, 0), 0);
+    // Check the selected result before running it. Never launch an installed app from search.
+    assert!(panel.text(search, 303).starts_with("price "));
+    panel.capture_window(search, "search.png");
+    panel.post(panel.control(search, 1), BM_CLICK, 0, 0);
+    let price = panel.dialog("价格计算");
+    assert_eq!(panel.text(price, 312), "$339.15");
+    panel.set_text(price, 310, "250");
+    panel.set_text(price, 311, "20");
+    assert_eq!(panel.text(price, 312), "$200.00");
+    panel.capture_window(price, "price.png");
+    // Closing the preview never presses Copy.
+    panel.close_modal(price);
+    panel.show();
+}
+
 #[test]
-#[ignore = "requires an interactive Windows desktop and no other instance"]
+#[ignore = "requires an interactive Windows desktop and no other MicaDeck instance"]
 fn desktop_smoke() {
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let id = format!(
@@ -284,96 +546,80 @@ fn desktop_smoke() {
     let path = env::temp_dir().join(&id);
     fs::create_dir(&path).unwrap();
     let sandbox = Sandbox(path);
-    // Also exercise a true first launch with absent config in an isolated folder.
-    let first_run = sandbox.0.join("fresh");
-    fs::create_dir(&first_run).unwrap();
-    {
-        let fresh = Panel::start(&first_run, &id);
-        let default: Value = serde_json::from_slice(
-            &fs::read(first_run.join("KrisQuickPanel/config.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(default["hold_ms"], 350);
-        assert_eq!(default["enabled"], true);
-        assert_eq!(default["slots"].as_array().unwrap().len(), 16);
-        fresh.capture("first-run.png");
-        fresh.click(310, 30);
-        fresh.capture("defaults.png");
-    }
-    let config = seed_config(&sandbox.0);
+
+    first_run(&sandbox.0.join("fresh"), &id);
+    let original = seed_config(&sandbox.0);
+    let before = fs::read(&original).unwrap();
+    let config = sandbox.0.join(r"MicaDeck\config.json");
+    let backup = config.with_file_name("config.v1.backup.json");
     let event_name = format!(r"Local\{id}");
     let raw = unsafe { CreateEventW(null(), 1, 0, wide(&event_name).as_ptr()) };
     assert!(!raw.is_null());
     let ready = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut panel = Panel::start(&sandbox.0, &event_name);
-
+    let panel = Panel::start(&sandbox.0, &event_name);
+    let old = read_config(&original);
+    let migrated = read_config(&config);
+    assert_eq!(migrated["schema_version"], 2);
+    for field in ["enabled", "hold_ms", "tolerance", "diagnostics"] {
+        assert_eq!(migrated[field], old[field]);
+    }
+    assert_eq!(migrated["global"].as_array().unwrap().len(), 16);
+    for i in 0..16 {
+        let slot = &old["slots"][i];
+        let entry = &migrated["global"][i];
+        if slot.is_null() {
+            assert!(entry.is_null());
+        } else {
+            assert_eq!(entry["name"], slot["name"]);
+            assert_eq!(entry["kind"]["app"], slot["path"]);
+        }
+    }
+    assert_eq!(fs::read(&backup).unwrap(), before);
     for (message, wp) in [(WM_KEYDOWN, 0x1b), (WM_CLOSE, 0), (HIDE, 0)] {
         panel.send(message, wp, 0);
         panel.visible(false);
-        panel.send(SHOW, 300, 280);
-        panel.visible(true);
+        panel.show();
     }
     panel.capture("panel.png");
-    panel.click(310, 30);
-    panel.click(336, 185);
-    let saved: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    assert_eq!(saved["hold_ms"], 400);
-    panel.capture("settings.png");
-    panel.click(30, 30);
-    // F2 opens a native modal editor. Only message our own test process.
-    panel.send(WM_MOUSEMOVE, 0, 0);
-    panel.send(WM_KEYDOWN, 0x09, 0);
-    unsafe {
-        PostMessageW(panel.hwnd, WM_KEYDOWN, 0x71, 0);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let dlg = FindWindowW(wide("#32770").as_ptr(), wide("应用名称").as_ptr());
-            let mut pid = 0;
-            if !dlg.is_null()
-                && GetWindowThreadProcessId(dlg, &mut pid) != 0
-                && pid == panel.child.id()
-                && GetWindow(dlg, GW_OWNER) == panel.hwnd
-                && IsWindowVisible(dlg) != 0
-            {
-                let input = GetDlgItem(dlg, 201);
-                let mut buf = [0u16; 65];
-                let len = SendMessageW(input, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize);
-                assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "启动测试");
-                assert_ne!(
-                    SendMessageW(input, WM_SETTEXT, 0, wide("新名字").as_ptr() as isize),
-                    0
-                );
-                let len = SendMessageW(input, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize);
-                assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "新名字");
-                assert_ne!(PostMessageW(GetDlgItem(dlg, 1), BM_CLICK, 0, 0), 0);
-                break;
-            }
-            assert!(Instant::now() < deadline, "No owned label editor");
-            thread::sleep(Duration::from_millis(15));
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while serde_json::from_slice::<Value>(&fs::read(&config).unwrap()).unwrap()["slots"][0]["name"]
-        != "新名字"
-    {
-        assert!(Instant::now() < deadline, "Changed label was not saved");
-        thread::sleep(Duration::from_millis(20));
-    }
-    panel.click(57, 102);
+    search_and_calculate(&panel);
+    let first = panel.point(58, 96);
+    let second = panel.point(150, 96);
+    panel.send(WM_LBUTTONDOWN, 1, first);
+    panel.send(WM_MOUSEMOVE, 1, second);
+    panel.send(WM_LBUTTONUP, 0, second);
+    let swapped = await_saved(&config, "drag", |c| c["global"][1] == migrated["global"][0]);
+    assert_eq!(swapped["global"][0], migrated["global"][1]);
+    assert_eq!(swapped["scenes"], migrated["scenes"]);
+    panel.click(80, 30);
+    await_saved(&config, "undo", |c| c["global"] == migrated["global"]);
+    // Keep both synthetic events in queue order. Sending a synchronous hover
+    // and posting F2 separately can let the real pointer's leave arrive first.
+    panel.post(panel.hwnd, WM_MOUSEMOVE, 0, first);
+    panel.post(panel.hwnd, WM_KEYDOWN, 0x71, 0);
+    let editor = panel.dialog("应用名称");
+    assert_eq!(panel.text(editor, 201), "启动测试");
+    panel.set_text(editor, 201, "新名字");
+    panel.post(panel.control(editor, 1), BM_CLICK, 0, 0);
+    panel.wait_closed(editor);
+    let renamed = await_saved(&config, "rename", |c| c["global"][0]["name"] == "新名字");
+    assert_eq!(renamed["global"][0]["id"], migrated["global"][0]["id"]);
+    assert_eq!(renamed["global"][0]["kind"], migrated["global"][0]["kind"]);
+    panel.show();
+    assert_eq!(
+        unsafe { WaitForSingleObject(ready.as_raw_handle(), 0) },
+        WAIT_TIMEOUT,
+        "Probe executed before launch"
+    );
+    panel.click(58, 96);
     panel.visible(false);
     assert_eq!(
         unsafe { WaitForSingleObject(ready.as_raw_handle(), 5000) },
         WAIT_OBJECT_0
     );
-
-    panel.send(QUIT, 0, 0);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Some(status) = panel.child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline, "Panel did not exit cleanly");
-        thread::sleep(Duration::from_millis(25));
-    }
+    panel.finish();
+    let restored = Panel::start(&sandbox.0, &event_name);
+    assert_eq!(read_config(&config)["global"], renamed["global"]);
+    restored.finish();
+    assert_eq!(fs::read(&backup).unwrap(), before);
+    assert_eq!(fs::read(&original).unwrap(), before);
 }

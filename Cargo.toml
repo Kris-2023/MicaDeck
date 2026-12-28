@@ -1,9 +1,9 @@
 [package]
-name = "kris-quick-panel"
-version = "0.1.0"
+name = "micadeck"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "A fast, local, mouse-first app launcher for Windows"
+description = "A native, mouse-first Windows toolbox with app-specific actions"
 publish = false
 
 [dependencies]
@@ -17,6 +17,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",

@@ -1,4 +1,4 @@
-// Regenerate assets/kris.ico with Node.js 22.2+ and no packages.
+// Regenerate assets/micadeck.ico with Node.js 22.2+ and no packages.
 // Every tray size is rendered directly to keep tile edges on the pixel grid.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { crc32, deflateSync } from 'node:zlib';
@@ -128,4 +128,4 @@ const frames = sizes.map((n, i) => {
 });
 
 mkdirSync(new URL('../assets/', import.meta.url), { recursive: true });
-writeFileSync(new URL('../assets/kris.ico', import.meta.url), Buffer.concat([index, ...frames]));
+writeFileSync(new URL('../assets/micadeck.ico', import.meta.url), Buffer.concat([index, ...frames]));

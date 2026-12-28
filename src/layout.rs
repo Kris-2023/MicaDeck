@@ -1,142 +1,243 @@
-//! All hit testing and drawing use the same logical pixel coordinates.
-pub const WIDTH: i32 = 384;
-pub const HEIGHT: i32 = 444;
-pub const GRID_Y: i32 = 62;
-const PAD: i32 = 14;
-const STEP: i32 = 90;
-pub const ROW: i32 = 84;
-pub const SETTINGS_Y: i32 = 68;
+//! The painter, pointer hit tests and keyboard navigation share device-pixel rectangles.
+use windows_sys::Win32::Foundation::{POINT, RECT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Box2(pub i32, pub i32, pub i32, pub i32);
-
-impl Box2 {
-    pub fn contains(self, x: i32, y: i32) -> bool {
-        x >= self.0 && x < self.0 + self.2 && y >= self.1 && y < self.1 + self.3
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target {
-    Cell(usize),
-    Gear,
+pub enum Hit {
+    None,
+    Search,
+    Edit,
+    Pin,
+    Settings,
     Close,
-    Enable,
-    Faster,
-    Slower,
-    Less,
-    More,
-    Logs,
-    Back,
+    Cell(usize),
+    GlobalPage(usize),
+    Page(usize),
+    Scene,
+    Lock,
+    Prev,
+    Next,
+    Undo,
 }
 
-impl Target {
-    pub fn area(self) -> Box2 {
-        use Target::*;
-        match self {
-            Cell(i) => Box2(
-                PAD + (i % 4) as i32 * STEP,
-                GRID_Y + (i / 4) as i32 * ROW,
-                86,
-                80,
-            ),
-            Gear => Box2(294, 13, 34, 34),
-            Close => Box2(334, 13, 34, 34),
-            Enable => Box2(16, SETTINGS_Y, 352, 70),
-            Faster => Box2(222, SETTINGS_Y + 100, 34, 34),
-            Slower => Box2(320, SETTINGS_Y + 100, 34, 34),
-            Less => Box2(222, SETTINGS_Y + 180, 34, 34),
-            More => Box2(320, SETTINGS_Y + 180, 34, 34),
-            Logs => Box2(16, SETTINGS_Y + 240, 352, 70),
-            Back => Box2(16, 13, 34, 34),
-        }
-    }
-}
-
-pub fn controls(settings: bool) -> Vec<Target> {
-    use Target::*;
-    if settings {
-        vec![Enable, Faster, Slower, Less, More, Logs, Back, Close]
-    } else {
-        (0..16).map(Cell).chain([Gear, Close]).collect()
-    }
-}
-
-pub fn hit(settings: bool, x: i32, y: i32) -> Option<Target> {
-    controls(settings)
-        .into_iter()
-        .find(|a| a.area().contains(x, y))
-}
+pub(crate) const TOOLS: [Hit; 5] = [Hit::Search, Hit::Edit, Hit::Pin, Hit::Settings, Hit::Close];
 
 #[derive(Clone, Copy, Debug)]
-pub struct Placement {
-    pub bounds: Box2,
-    pub scale: f64,
+pub struct Layout {
+    pub width: i32,
+    pub height: i32,
+    pub dpi: u32,
+    pub(crate) compact: bool,
+    pub(crate) labels: bool,
+    // Dimensions below are in DIPs. Round edges (not widths) at fractional monitor scales.
+    width_dip: i32,
+    row: i32,
+    divider: i32,
 }
 
-pub fn px(scale: f64, v: i32) -> i32 {
-    (v as f64 * scale).round() as i32
-}
-
-/// Work areas may have negative origins and taskbars on any side.
-pub fn place(work: Box2, at: (i32, i32), dpi: u32) -> Placement {
-    let Box2(x, y, w, h) = work;
-    let scale = (dpi.max(1) as f64 / 96.0)
-        .min(w.max(1) as f64 / WIDTH as f64)
-        .min(h.max(1) as f64 / HEIGHT as f64);
-    let width = px(scale, WIDTH);
-    let height = px(scale, HEIGHT);
-    let left = (at.0 - width / 2).clamp(x, (x + w - width).max(x));
-    let top = (at.1 - height / 2).clamp(y, (y + h - height).max(y));
-    Placement {
-        bounds: Box2(left, top, width, height),
-        scale,
+impl Layout {
+    pub fn new(dpi: u32, compact: bool, labels: bool) -> Self {
+        let row = if compact { 71 } else { 82 } - if labels { 0 } else { 18 };
+        let mut layout = Self {
+            width: 0,
+            height: 0,
+            dpi: dpi.clamp(1, 960),
+            compact,
+            labels,
+            width_dip: if compact { 352 } else { 394 },
+            row,
+            divider: 81 + 2 * row,
+        };
+        layout.width = layout.px(layout.width_dip);
+        layout.height = layout.px(157 + 4 * row);
+        layout
     }
+
+    pub fn fit(self, work: RECT) -> Self {
+        let max_dpi = |pixels: i32, dip: i32| (pixels.max(1) as u64 * 96 / dip as u64) as u32;
+        let dpi = self
+            .dpi
+            .min(max_dpi(work.right - work.left, self.width_dip))
+            .min(max_dpi(work.bottom - work.top, 157 + 4 * self.row));
+        Self::new(dpi, self.compact, self.labels)
+    }
+
+    pub(crate) fn px(&self, dip: i32) -> i32 {
+        (dip * self.dpi as i32 + 48) / 96
+    }
+
+    pub(crate) fn divider(&self) -> i32 {
+        self.px(self.divider)
+    }
+
+    pub fn lower(&self, y: i32) -> bool {
+        y >= self.divider()
+    }
+
+    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: self.px(x),
+            top: self.px(y),
+            right: self.px(x + w),
+            bottom: self.px(y + h),
+        }
+    }
+
+    pub(crate) fn area(&self, hit: Hit) -> RECT {
+        let w = self.width_dip;
+        let y = self.divider + 10;
+        match hit {
+            Hit::Search | Hit::Edit | Hit::Pin | Hit::Settings | Hit::Close => {
+                let index = TOOLS.iter().position(|&t| t == hit).unwrap() as i32;
+                self.rect(w - 174 + 32 * index, 16, 31, 31)
+            }
+            // Undo temporarily replaces the title. It never covers a live cell.
+            Hit::Undo => self.rect(15, 14, w - 195, 35),
+            Hit::Scene => self.rect(16, y, 121, 28),
+            Hit::Lock => self.rect(140, y + 1, 25, 26),
+            Hit::Prev => self.rect(w - 70, y + 1, 25, 26),
+            Hit::Next => self.rect(w - 44, y + 1, 25, 26),
+            Hit::Cell(i) if i < 16 => {
+                let row = (i % 8 / 4) as i32;
+                let col = (i % 4) as i32;
+                let x = |n| 14 + ((w - 24) * n + 2) / 4;
+                let top = if i < 8 { 57 } else { self.divider + 44 };
+                self.rect(
+                    x(col),
+                    top + (self.row + 2) * row,
+                    x(col + 1) - x(col) - 4,
+                    self.row,
+                )
+            }
+            Hit::Page(i) | Hit::GlobalPage(i) if i < 2 => {
+                let top = if matches!(hit, Hit::GlobalPage(_)) {
+                    57
+                } else {
+                    self.divider + 44
+                };
+                self.rect(w / 2 - 15 + 15 * i as i32, top + 2 * self.row + 2, 15, 19)
+            }
+            _ => self.rect(0, 0, 0, 0),
+        }
+    }
+
+    pub fn center(&self, hit: Hit) -> (i32, i32) {
+        if hit == Hit::None {
+            return (self.width / 2, self.px(self.divider + 24));
+        }
+        let r = self.area(hit);
+        ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> Hit {
+        use Hit::*;
+        TOOLS
+            .into_iter()
+            .chain([Undo, Scene, Lock, Prev, Next])
+            .chain((0..2).map(GlobalPage))
+            .chain((0..2).map(Page))
+            .chain((0..16).map(Cell))
+            .find(|&h| {
+                let r = self.area(h);
+                x >= r.left && x < r.right && y >= r.top && y < r.bottom
+            })
+            .unwrap_or(None)
+    }
+}
+
+/// Center on the neutral strip whenever possible, including on negative-origin monitors.
+pub fn position(anchor: POINT, work: RECT, layout: &Layout) -> (i32, i32) {
+    let (x, y) = layout.center(Hit::None);
+    (
+        (anchor.x - x).clamp(work.left, (work.right - layout.width).max(work.left)),
+        (anchor.y - y).clamp(work.top, (work.bottom - layout.height).max(work.top)),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn every_cell_center_is_clickable() {
-        for settings in [false, true] {
-            for c in controls(settings) {
-                let Box2(x, y, w, h) = c.area();
-                assert_eq!(hit(settings, x + w / 2, y + h / 2), Some(c));
-                assert!(x >= 0 && x + w <= WIDTH && y >= 0 && y + h <= HEIGHT);
-            }
-        }
-        assert_eq!(hit(false, 102, 100), None);
-        assert_eq!(hit(false, -1, 100), None);
-    }
 
     #[test]
-    fn never_crosses_work_area() {
-        for Box2(x, y, w, h) in [
-            Box2(-1920, -800, 1920, 1040),
-            Box2(20, 50, 1230, 672),
-            Box2(0, 0, 300, 375),
-        ] {
-            for dpi in [96, 120, 144, 168, 192, 240] {
-                for at in [
-                    (x, y),
-                    (x + w, y + h),
-                    (x + w, y),
-                    (x, y + h),
-                    (x + w / 2, y + h / 2),
-                ] {
-                    let Box2(l, t, cx, cy) = place(Box2(x, y, w, h), at, dpi).bounds;
-                    assert!(l >= x && t >= y && l + cx <= x + w && t + cy <= y + h);
-                    assert!(cx > 0 && cy > 0);
+    fn grid_and_navigation_share_hit_rectangles() {
+        use Hit::*;
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            for compact in [true, false] {
+                for labels in [true, false] {
+                    let l = Layout::new(dpi, compact, labels);
+                    for t in TOOLS
+                        .into_iter()
+                        .chain([
+                            Undo,
+                            Scene,
+                            Lock,
+                            Prev,
+                            Next,
+                            GlobalPage(0),
+                            GlobalPage(1),
+                            Page(0),
+                            Page(1),
+                            None,
+                        ])
+                        .chain((0..16).map(Cell))
+                    {
+                        let (x, y) = l.center(t);
+                        assert!((0..l.width).contains(&x) && (0..l.height).contains(&y));
+                        assert_eq!(l.hit(x, y), t);
+                    }
+                    assert!(!l.lower(l.center(Cell(7)).1));
+                    assert!(l.lower(l.center(Cell(8)).1));
+                    let r = l.area(Cell(0));
+                    assert_eq!(l.hit(r.right, r.top), None);
+                    assert_eq!(l.hit(-1, r.top), None);
                 }
             }
         }
     }
 
     #[test]
-    fn scales_and_centers_on_pointer() {
-        assert_eq!(
-            place(Box2(-1920, -500, 1920, 1200), (-700, 100), 144).bounds,
-            Box2(-988, -233, 576, 666)
-        );
+    fn neutral_origin_and_prototype_dimensions() {
+        let l = Layout::new(96, false, true);
+        assert_eq!((l.width, l.height), (394, 485));
+        assert_eq!(l.center(Hit::None), (197, 269));
+        let work = RECT {
+            left: -1920,
+            top: -500,
+            right: 0,
+            bottom: 700,
+        };
+        assert_eq!(position(POINT { x: -700, y: 100 }, work, &l), (-897, -169));
+    }
+
+    #[test]
+    fn fits_negative_and_small_work_areas() {
+        for (left, top, w, h) in [
+            (-1920, -800, 1920, 1040),
+            (20, 50, 1230, 672),
+            (0, 0, 300, 375),
+        ] {
+            let work = RECT {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            };
+            for dpi in [96, 120, 144, 192, 240] {
+                let l = Layout::new(dpi, false, true).fit(work);
+                for (x, y) in [
+                    (left, top),
+                    (left + w, top + h),
+                    (left + w, top),
+                    (left, top + h),
+                ] {
+                    let (a, b) = position(POINT { x, y }, work, &l);
+                    assert!(
+                        a >= left
+                            && b >= top
+                            && a + l.width <= work.right
+                            && b + l.height <= work.bottom
+                    );
+                }
+            }
+        }
     }
 }
