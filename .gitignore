@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.pdb
+*.log
+*.local.json
+config.json
+.idea/
+.vscode/
+Thumbs.db

@@ -1,0 +1,40 @@
+// Standalone resources for both rc.exe and windres. Compile from the crate root.
+1 ICON "assets/kris.ico"
+1 24 "app.manifest"
+
+// Native label editor. The caller localizes captions at initialization.
+101 DIALOGEX 0, 0, 212, 67
+STYLE 0x80C800C0
+EXSTYLE 0x00000080
+CAPTION "Kris Quick Panel"
+FONT 9, "Segoe UI"
+BEGIN
+    EDITTEXT 201, 9, 10, 194, 15, 0x00810080
+    DEFPUSHBUTTON "OK", 1, 95, 38, 52, 18
+    PUSHBUTTON "Cancel", 2, 151, 38, 52, 18
+END
+
+1 VERSIONINFO
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Kris Quick Panel\0"
+            VALUE "FileVersion", "0.1.0\0"
+            VALUE "ProductName", "Kris Quick Panel\0"
+            VALUE "ProductVersion", "0.1.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
