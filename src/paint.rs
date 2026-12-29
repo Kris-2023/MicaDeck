@@ -2,6 +2,7 @@
 use crate::config::{local_target, Config, Kind, Scene};
 use crate::layout::{Hit, Layout, TOOLS};
 use crate::wide;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -38,11 +39,16 @@ impl Drop for GdiSession {
 
 // Keep the native handle for tray and dialogs. Extract the alpha channel once
 // so GDI+ can resample it along with the color when hovering or changing DPI.
-pub struct Icon(pub HICON, Option<(i32, Vec<u32>)>);
+pub struct Icon(pub HICON, Option<(i32, Vec<u32>)>, Cell<*mut GpBitmap>);
 impl Drop for Icon {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
+        unsafe {
+            // Dispose the cached bitmap before the pixel buffer it wraps.
+            let bitmap = self.2.get();
+            if !bitmap.is_null() {
+                GdipDisposeImage(bitmap.cast());
+            }
+            if !self.0.is_null() {
                 DestroyIcon(self.0);
             }
         }
@@ -56,6 +62,7 @@ impl Icon {
             Self(
                 LoadImageW(module, 1usize as _, IMAGE_ICON, size, size, 0),
                 None,
+                Cell::new(null_mut()),
             )
         }
     }
@@ -73,7 +80,7 @@ impl Icon {
                 }
             }
         }
-        Self(h, unsafe { Self::pixels(h) })
+        Self(h, unsafe { Self::pixels(h) }, Cell::new(null_mut()))
     }
 
     unsafe fn pixels(h: HICON) -> Option<(i32, Vec<u32>)> {
@@ -129,6 +136,98 @@ impl Icon {
     pub fn handle(&self) -> HICON {
         self.0
     }
+
+    /// Cached GDI+ bitmap wrapping the extracted pixels; created once per
+    /// icon instead of on every frame. The pixel buffer lives in `self`,
+    /// and `Drop` disposes the bitmap before that buffer goes away.
+    fn bitmap(&self) -> *mut GpBitmap {
+        let cached = self.2.get();
+        if !cached.is_null() {
+            return cached;
+        }
+        let Some((size, pixels)) = &self.1 else {
+            return null_mut();
+        };
+        let mut bitmap = null_mut();
+        // PixelFormat32bppARGB from GdiplusPixelFormats.h.
+        const ARGB: i32 = 0x26200a;
+        let ok = unsafe {
+            GdipCreateBitmapFromScan0(
+                *size,
+                *size,
+                size * 4,
+                ARGB,
+                pixels.as_ptr().cast(),
+                &mut bitmap,
+            ) == 0
+        };
+        if ok {
+            self.2.set(bitmap);
+            bitmap
+        } else {
+            null_mut()
+        }
+    }
+}
+
+thread_local! {
+    /// Brand icons by pixel size; the header used to LoadImageW every frame.
+    static BRAND: RefCell<HashMap<i32, &'static Icon>> = RefCell::new(HashMap::new());
+    /// Fonts by (pixel height, bold, ascii face). A handful of variants in
+    /// practice; cleared if DPI hopping ever grows it past the cap.
+    static FONTS: RefCell<HashMap<(i32, bool, bool), HFONT>> = RefCell::new(HashMap::new());
+}
+
+fn brand_icon(size: i32) -> &'static Icon {
+    BRAND.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        // Leaked on purpose: a few DPI sizes for the process lifetime, and
+        // callers need a plain reference while painting.
+        *cache
+            .entry(size)
+            .or_insert_with(|| Box::leak(Box::new(Icon::brand(size))))
+    })
+}
+
+fn cached_font(height: i32, bold: bool, ascii: bool) -> HFONT {
+    FONTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(font) = cache.get(&(height, bold, ascii)) {
+            return *font;
+        }
+        if cache.len() >= 32 {
+            for font in cache.drain().map(|(_, f)| f) {
+                unsafe { DeleteObject(font) };
+            }
+        }
+        let face = match (ascii, bold) {
+            (true, true) => "Segoe UI Semibold",
+            (true, false) => "Segoe UI",
+            _ => "Microsoft YaHei UI",
+        };
+        let font = unsafe {
+            CreateFontW(
+                -height.max(1),
+                0,
+                0,
+                0,
+                if bold { 600 } else { 400 },
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as _,
+                0,
+                0,
+                CLEARTYPE_QUALITY as _,
+                0,
+                wide(face).as_ptr(),
+            )
+        };
+        if !font.is_null() {
+            cache.insert((height, bold, ascii), font);
+        }
+        font
+    })
 }
 
 pub struct View<'a> {
@@ -226,28 +325,8 @@ impl Canvas<'_> {
     }
 
     fn label(&self, text: &str, mut r: RECT, size: i32, color: u32, align: u32, bold: bool) {
-        let face = match (text.is_ascii(), bold) {
-            (true, true) => "Segoe UI Semibold",
-            (true, false) => "Segoe UI",
-            _ => "Microsoft YaHei UI",
-        };
         unsafe {
-            let font = CreateFontW(
-                -self.px(size).max(1),
-                0,
-                0,
-                0,
-                if bold { 600 } else { 400 },
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as _,
-                0,
-                0,
-                CLEARTYPE_QUALITY as _,
-                0,
-                wide(face).as_ptr(),
-            );
+            let font = cached_font(self.px(size), bold, text.is_ascii());
             if font.is_null() {
                 return;
             }
@@ -262,7 +341,6 @@ impl Canvas<'_> {
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align,
             );
             SelectObject(self.dc, old);
-            DeleteObject(font);
         }
     }
 
@@ -271,32 +349,18 @@ impl Canvas<'_> {
             return false;
         };
         unsafe {
-            if let Some((size, pixels)) = &icon.1 {
-                let mut bitmap = null_mut();
-                // PixelFormat32bppARGB from GdiplusPixelFormats.h.
-                const ARGB: i32 = 0x26200a;
-                if GdipCreateBitmapFromScan0(
-                    *size,
-                    *size,
-                    size * 4,
-                    ARGB,
-                    pixels.as_ptr().cast(),
-                    &mut bitmap,
+            let bitmap = icon.bitmap();
+            if !bitmap.is_null()
+                && GdipDrawImageRectI(
+                    self.g,
+                    bitmap.cast(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
                 ) == 0
-                {
-                    let status = GdipDrawImageRectI(
-                        self.g,
-                        bitmap.cast(),
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                    );
-                    GdipDisposeImage(bitmap.cast());
-                    if status == 0 {
-                        return true;
-                    }
-                }
+            {
+                return true;
             }
             GdipFlush(self.g, FlushIntentionSync);
             DrawIconEx(
@@ -350,7 +414,7 @@ impl Canvas<'_> {
             );
         } else {
             let size = self.px(26);
-            self.icon(Some(&Icon::brand(size)), square((self.px(33), cy), size));
+            self.icon(Some(brand_icon(size)), square((self.px(33), cy), size));
             self.label(
                 if v.editing {
                     "编辑面板"
@@ -598,6 +662,10 @@ impl Canvas<'_> {
 /// # Safety
 /// `dest` is a writable HDC on the UI thread with GDI+ initialized.
 pub unsafe fn draw(dest: HDC, layout: &Layout, view: &View<'_>) {
+    draw_clipped(dest, layout, view, None)
+}
+
+unsafe fn draw_clipped(dest: HDC, layout: &Layout, view: &View<'_>, clip: Option<RECT>) {
     if dest.is_null() {
         return;
     }
@@ -612,11 +680,31 @@ pub unsafe fn draw(dest: HDC, layout: &Layout, view: &View<'_>) {
     }
     let old = SelectObject(dc, bitmap);
     SetBkMode(dc, TRANSPARENT as i32);
+    // Hover repaints invalidate only the old/new hit areas; clip raster work
+    // (gradient, shadows, labels) to that region instead of the full panel.
+    let clip = clip.filter(|r| r.right > r.left && r.bottom > r.top);
+    if let Some(r) = clip {
+        let region = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+        if !region.is_null() {
+            SelectClipRgn(dc, region);
+            DeleteObject(region);
+        }
+    }
     let mut g = null_mut();
     if GdipCreateFromHDC(dc, &mut g) == 0 {
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
         GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
         GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+        if let Some(r) = clip {
+            GdipSetClipRectI(
+                g,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                CombineModeReplace,
+            );
+        }
         {
             let canvas = Canvas {
                 layout,
@@ -626,7 +714,11 @@ pub unsafe fn draw(dest: HDC, layout: &Layout, view: &View<'_>) {
             };
             canvas.panel(view);
         }
-        BitBlt(dest, 0, 0, layout.width, layout.height, dc, 0, 0, SRCCOPY);
+        let (x, y, w, h) = match clip {
+            Some(r) => (r.left, r.top, r.right - r.left, r.bottom - r.top),
+            None => (0, 0, layout.width, layout.height),
+        };
+        BitBlt(dest, x, y, w, h, dc, x, y, SRCCOPY);
     }
     SelectObject(dc, old);
     DeleteObject(bitmap);
@@ -638,6 +730,6 @@ pub unsafe fn draw(dest: HDC, layout: &Layout, view: &View<'_>) {
 pub unsafe fn paint(hwnd: HWND, layout: &Layout, view: &View<'_>) {
     let mut ps = std::mem::zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
-    draw(dc, layout, view);
+    draw_clipped(dc, layout, view, Some(ps.rcPaint));
     EndPaint(hwnd, &ps);
 }

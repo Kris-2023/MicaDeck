@@ -119,8 +119,10 @@ impl Target {
         let (path, started) = process(pid)?;
         (self.started == started).then_some(path)
     }
-    pub fn name(&self) -> String {
-        let Some(path) = self.path() else {
+    /// Display name for an already-queried process path, so callers on the
+    /// panel-summon path do not query the process twice.
+    pub fn name_of(path: Option<&std::path::Path>) -> String {
+        let Some(path) = path else {
             return "通用".into();
         };
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();

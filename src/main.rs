@@ -83,7 +83,9 @@ struct App {
     editing: bool,
     scene: Scene,
     context: String,
-    context_icon: Option<Icon>,
+    context_icon: Option<PathBuf>,
+    context_icons: HashMap<PathBuf, Icon>,
+    hints: Vec<(i32, i32, i32, i32, String)>,
     target: Option<Target>,
     hover: Hit,
     pressed: Hit,
@@ -164,15 +166,38 @@ impl App {
         .into()
     }
     fn update_hints(&mut self) {
-        let list = layout::TOOLS
+        // Rebuilding 27 tooltips on every summon/resize is wasted work when
+        // neither layout nor labels changed; refresh only on a real change.
+        let list: Vec<(i32, i32, i32, i32, String)> = layout::TOOLS
             .into_iter()
             .chain([Hit::Undo, Hit::Scene, Hit::Lock, Hit::Prev, Hit::Next])
             .chain((0..16).map(Hit::Cell))
             .chain((0..2).map(Hit::GlobalPage))
             .chain((0..2).map(Hit::Page))
-            .map(|hit| (self.layout.area(hit), wide(&self.hint(hit))))
+            .map(|hit| {
+                let r = self.layout.area(hit);
+                (r.left, r.top, r.right, r.bottom, self.hint(hit))
+            })
             .collect();
-        self.tips.refresh(list);
+        if list == self.hints {
+            return;
+        }
+        self.hints = list.clone();
+        self.tips.refresh(
+            list.into_iter()
+                .map(|(l, t, r, b, text)| {
+                    (
+                        RECT {
+                            left: l,
+                            top: t,
+                            right: r,
+                            bottom: b,
+                        },
+                        wide(&text),
+                    )
+                })
+                .collect(),
+        );
     }
     fn busy(&self) {
         self.hook.set_busy(self.visible || self.modal);
@@ -182,7 +207,10 @@ impl App {
             config: &self.cfg,
             scene: self.scene,
             context: &self.context,
-            context_icon: self.context_icon.as_ref(),
+            context_icon: self
+                .context_icon
+                .as_ref()
+                .and_then(|p| self.context_icons.get(p)),
             icons: &self.icons,
             hover: self.hover,
             dragging: self.dragging,
@@ -203,30 +231,53 @@ impl App {
         }
     }
     fn sync_icons(&mut self) {
-        let mut old = std::mem::take(&mut self.icons);
-        for e in self
+        // Lazy extraction: only the two visible pages (16 cells) load icons;
+        // the other pages load when first shown. Extracting all 80 slots up
+        // front (with COM shortcut parsing) slowed cold start and edits.
+        let live: std::collections::HashSet<u64> = self
             .cfg
             .global
             .iter()
             .chain(self.cfg.scenes.iter().flatten())
             .flatten()
-        {
-            if let Kind::App(path) = &e.kind {
-                self.icons.insert(
-                    e.id,
-                    old.remove(&e.id).unwrap_or_else(|| Icon::load(path, 64)),
-                );
-            }
+            .filter(|e| matches!(e.kind, Kind::App(_)))
+            .map(|e| e.id)
+            .collect();
+        self.icons.retain(|id, _| live.contains(id));
+        let visible: Vec<(u64, PathBuf)> = (0..16)
+            .filter_map(|i| self.item(i))
+            .filter_map(|e| match &e.kind {
+                Kind::App(path) => Some((e.id, path.clone())),
+                Kind::Builtin(_) => None,
+            })
+            .collect();
+        for (id, path) in visible {
+            self.icons
+                .entry(id)
+                .or_insert_with(|| Icon::load(&path, 64));
         }
     }
     fn set_target(&mut self, target: Option<Target>, manual: Option<Scene>) {
         self.target = target;
         self.scene = manual.unwrap_or_else(|| resolve(&self.cfg, target.map(|t| t.scene)));
         let matched = target.filter(|t| t.scene == self.scene && t.scene != Scene::General);
-        self.context = matched
-            .map(|t| t.name())
-            .unwrap_or_else(|| self.scene.name().into());
-        self.context_icon = matched.and_then(|t| t.path()).map(|p| Icon::load(&p, 32));
+        // One process query serves both the label and the icon; the icon is
+        // cached by exe path so repeat summons in the same app extract nothing.
+        let path = matched.and_then(|t| t.path());
+        self.context = if matched.is_some() {
+            Target::name_of(path.as_deref())
+        } else {
+            self.scene.name().into()
+        };
+        if let Some(p) = &path {
+            if !self.context_icons.contains_key(p) {
+                if self.context_icons.len() >= 16 {
+                    self.context_icons.clear();
+                }
+                self.context_icons.insert(p.clone(), Icon::load(p, 32));
+            }
+        }
+        self.context_icon = path;
         self.hover = Hit::None;
         self.wheel[1] = 0;
     }
@@ -239,6 +290,25 @@ fn point(l: LPARAM) -> POINT {
 }
 unsafe fn repaint(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
+}
+
+/// Invalidate only the given hit areas (hover moves), inflated slightly for
+/// shadows/raised icons. Full repaint stays the default everywhere else.
+unsafe fn repaint_hits(hwnd: HWND, hits: &[Hit]) {
+    app(|a| {
+        for hit in hits {
+            if *hit == Hit::None {
+                continue;
+            }
+            let mut r = a.layout.area(*hit);
+            let d = a.layout.px(4);
+            r.left -= d;
+            r.top -= d;
+            r.right += d;
+            r.bottom += d;
+            InvalidateRect(hwnd, &r, 0);
+        }
+    });
 }
 unsafe fn update_tray(hwnd: HWND, msg: u32) -> bool {
     let (icon, on) = app(|a| (a.small.handle(), a.cfg.enabled && !a.legacy));
@@ -260,9 +330,8 @@ unsafe fn configure(
     }
     app(|a| {
         let old = std::mem::replace(&mut a.cfg, next);
-        if old.global != a.cfg.global || old.scenes != a.cfg.scenes {
-            a.sync_icons();
-        }
+        // Also covers page/scene flips revealing lazily-loaded icons.
+        a.sync_icons();
         if let Some(label) = edit {
             a.undo = Some(old);
             a.toast = Some(label);
@@ -329,6 +398,7 @@ unsafe fn show(hwnd: HWND, pt: POINT, gesture: bool) {
     };
     app(|a| {
         a.set_target(target, None);
+        a.sync_icons();
         a.visible = true;
         a.anchor = pt;
         a.slide = gesture && a.cfg.slide;
@@ -664,8 +734,8 @@ unsafe fn key(hwnd: HWND, k: u16) {
                 .position(|t| *t == focus)
                 .map(|i| (i as i32 + step).rem_euclid(items.len() as i32) as usize)
                 .unwrap_or(if step < 0 { items.len() - 1 } else { 0 });
-            app(|a| a.hover = items[idx]);
-            repaint(hwnd);
+            let old = app(|a| std::mem::replace(&mut a.hover, items[idx]));
+            repaint_hits(hwnd, &[old, items[idx]]);
         }
         _ => {}
     }
@@ -770,6 +840,7 @@ unsafe fn track_foreground(hwnd: HWND) {
     if app(|a| a.target != t) {
         app(|a| {
             a.set_target(t, None);
+            a.sync_icons();
             a.update_hints();
         });
         repaint(hwnd);
@@ -893,19 +964,24 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                     }
                 }
                 a.hover = hit;
-                (old != (a.hover, a.dragging), hit != Hit::None)
+                ((old.0, old.1, a.hover, a.dragging), hit != Hit::None)
             });
             SetCursor(LoadCursorW(
                 null_mut(),
                 if active { IDC_HAND } else { IDC_ARROW },
             ));
-            if change {
-                repaint(hwnd);
+            let (old_hover, old_drag, hover, dragging) = change;
+            if dragging.is_some() || old_drag.is_some() {
+                if (old_hover, old_drag) != (hover, dragging) {
+                    repaint(hwnd);
+                }
+            } else if old_hover != hover {
+                repaint_hits(hwnd, &[old_hover, hover]);
             }
         }
         WM_MOUSELEAVE => {
-            app(|a| a.hover = Hit::None);
-            repaint(hwnd);
+            let old = app(|a| std::mem::replace(&mut a.hover, Hit::None));
+            repaint_hits(hwnd, &[old]);
         }
         WM_LBUTTONDOWN => {
             let pt = point(l);
@@ -1028,6 +1104,8 @@ unsafe fn run() -> Result<(), String> {
         scene: Scene::General,
         context: String::new(),
         context_icon: None,
+        context_icons: HashMap::new(),
+        hints: Vec::new(),
         target: None,
         hover: Hit::None,
         pressed: Hit::None,
