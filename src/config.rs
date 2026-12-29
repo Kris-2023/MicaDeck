@@ -24,6 +24,7 @@ use windows_sys::Win32::UI::Shell::{
 const SCHEMA_VERSION: u32 = 2;
 const MAX_BYTES: u64 = 1024 * 1024;
 const BACKUP: &str = "config.v1.backup.json";
+const ROLLING_BACKUP: &str = "config.json.bak";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -178,15 +179,28 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 }
 
 impl Config {
-    pub fn load() -> Result<Self, String> {
+    /// Returns the configuration plus an optional user-visible notice when a
+    /// corrupt file had to be recovered from the rolling backup or defaults.
+    pub fn load() -> Result<(Self, Option<String>), String> {
         Self::load_at(&config_path())
     }
 
-    fn load_at(path: &Path) -> Result<Self, String> {
-        if let Some(bytes) = read_bytes(path)? {
-            let cfg: Self = decode(&bytes)?;
-            cfg.check()?;
-            return Ok(cfg);
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let cfg: Self = decode(bytes)?;
+        cfg.check()?;
+        Ok(cfg)
+    }
+
+    fn load_at(path: &Path) -> Result<(Self, Option<String>), String> {
+        match read_bytes(path) {
+            Ok(Some(bytes)) => match Self::parse(&bytes) {
+                Ok(cfg) => return Ok((cfg, None)),
+                Err(primary) => return Self::recover(path, &primary),
+            },
+            Ok(None) => {}
+            // Unreadable or oversized: still try recovery; recover() refuses
+            // to touch anything if the corrupt file cannot be moved aside.
+            Err(primary) => return Self::recover(path, &primary),
         }
         let root = path
             .parent()
@@ -200,16 +214,21 @@ impl Config {
             }
             let mut cfg = Self {
                 enabled: old.enabled,
-                hold_ms: old.hold_ms,
-                tolerance: old.tolerance,
+                // Clamp instead of failing the whole migration on one bad value.
+                hold_ms: old.hold_ms.clamp(200, 1000),
+                tolerance: old.tolerance.clamp(2, 32),
                 diagnostics: old.diagnostics,
                 ..Self::with_scenes()
             };
             // Only seed scene pages. A deliberately empty slot on either old page stays empty.
+            // Skip individual bad slots rather than bricking startup.
             for (i, item) in old.slots.into_iter().enumerate() {
                 if let Some(item) = item {
-                    if !is_exe_path(&item.path) {
-                        return Err(format!("旧配置第 {} 格的程序路径无效", i + 1));
+                    if !is_exe_path(&item.path)
+                        || item.name.trim().is_empty()
+                        || item.name.chars().any(char::is_control)
+                    {
+                        continue;
                     }
                     cfg.global[i] = Some(Entry {
                         id: i as u64 + 1,
@@ -233,7 +252,38 @@ impl Config {
             Self::default()
         };
         cfg.save_at(path, false)?;
-        Ok(cfg)
+        Ok((cfg, None))
+    }
+
+    /// The on-disk config failed to load. Preserve it under a
+    /// `config.corrupt-<unix-secs>.json` name, then restore the rolling
+    /// backup if it parses, otherwise fall back to defaults. Never silently
+    /// discards the user's file: if it cannot be moved aside, fail.
+    fn recover(path: &Path, primary: &str) -> Result<(Self, Option<String>), String> {
+        let preserved = preserve_corrupt(path)
+            .map_err(|e| format!("{primary}\n\n损坏的配置无法移走，未做任何修改：{e}"))?;
+        let backup_path = path.with_file_name(ROLLING_BACKUP);
+        if let Ok(Some(bytes)) = read_bytes(&backup_path) {
+            if let Ok(cfg) = Self::parse(&bytes) {
+                atomic_write(path, &bytes, false).map_err(|e| format!("配置恢复失败：{e}"))?;
+                return Ok((
+                    cfg,
+                    Some(format!(
+                        "配置文件损坏，已从上一份备份恢复。\n损坏文件已保留为：\n{}\n\n{primary}",
+                        preserved.display()
+                    )),
+                ));
+            }
+        }
+        let cfg = Self::default();
+        cfg.save_at(path, false)?;
+        Ok((
+            cfg,
+            Some(format!(
+                "配置文件损坏且无可用备份，已以默认配置启动。\n损坏文件已保留为：\n{}\n\n{primary}",
+                preserved.display()
+            )),
+        ))
     }
 
     pub fn slots(&self, scene: Option<Scene>) -> &Slots {
@@ -314,12 +364,46 @@ impl Config {
         if bytes.len() as u64 > MAX_BYTES {
             return Err("配置文件大于 1 MB".into());
         }
+        if replace {
+            // Rotate the previous good config into config.json.bak so a later
+            // corruption can roll back one step. Best-effort: a backup failure
+            // must not block saving, and a corrupt current file must never
+            // overwrite a good backup.
+            if let Ok(Some(prior)) = read_bytes(path) {
+                if prior != bytes && Self::parse(&prior).is_ok() {
+                    let _ = atomic_write(&path.with_file_name(ROLLING_BACKUP), &prior, true);
+                }
+            }
+        }
         atomic_write(path, &bytes, replace).map_err(|e| format!("配置保存失败：{e}"))
     }
 }
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn preserve_corrupt(path: &Path) -> io::Result<PathBuf> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for n in 0.. {
+        let name = if n == 0 {
+            format!("config.corrupt-{secs}.json")
+        } else {
+            format!("config.corrupt-{secs}-{n}.json")
+        };
+        let target = path.with_file_name(name);
+        if target.exists() {
+            continue;
+        }
+        // Same directory, so this is a rename, never a copy that could
+        // truncate the only copy of the user's data.
+        fs::rename(path, &target)?;
+        return Ok(target);
+    }
+    unreachable!()
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
@@ -866,14 +950,14 @@ mod tests {
     #[test]
     fn first_run_persists_defaults_and_validates_all_builtins() {
         let dir = TempDir::new();
-        let cfg = Config::load_at(&dir.config()).unwrap();
+        let cfg = Config::load_at(&dir.config()).unwrap().0;
         assert_eq!((cfg.hold_ms, cfg.tolerance), (350, 8));
         assert!(cfg.enabled && !cfg.diagnostics && cfg.labels && cfg.follow && !cfg.slide);
         for scene in Scene::ALL {
             assert_eq!(cfg.slots(Some(scene)).iter().flatten().count(), 16);
             assert_ne!(scene.page_name(0), scene.page_name(1));
         }
-        assert_eq!(cfg, Config::load_at(&dir.config()).unwrap());
+        assert_eq!(cfg, Config::load_at(&dir.config()).unwrap().0);
         assert!(!dir.config().with_file_name(BACKUP).exists());
     }
 
@@ -882,7 +966,7 @@ mod tests {
         let dir = TempDir::new();
         let raw = legacy();
         dir.seed(&raw);
-        let cfg = Config::load_at(&dir.config()).unwrap();
+        let cfg = Config::load_at(&dir.config()).unwrap().0;
         assert!(!cfg.enabled && cfg.diagnostics);
         assert_eq!((cfg.hold_ms, cfg.tolerance), (525, 11));
         for (i, cell) in cfg.global.iter().enumerate() {
@@ -895,7 +979,7 @@ mod tests {
         }
         assert_eq!(fs::read(dir.legacy()).unwrap(), raw);
         dir.seed(b"modified");
-        assert_eq!(cfg, Config::load_at(&dir.config()).unwrap());
+        assert_eq!(cfg, Config::load_at(&dir.config()).unwrap().0);
         assert_eq!(fs::read(dir.config().with_file_name(BACKUP)).unwrap(), raw);
     }
 
@@ -936,8 +1020,65 @@ mod tests {
         let path = dir.config();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"invalid").unwrap();
-        assert!(Config::load_at(&path).is_err());
-        assert_eq!(fs::read(path).unwrap(), b"invalid");
+        // Corrupt current config: preserved aside, defaults start, notice shown.
+        let (cfg, notice) = Config::load_at(&path).unwrap();
+        assert_eq!(cfg.hold_ms, 350);
+        assert!(notice.is_some());
+        let preserved: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.corrupt-")
+            })
+            .collect();
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(fs::read(preserved[0].path()).unwrap(), b"invalid");
+        // The new config on disk is valid now.
+        assert_eq!(Config::load_at(&path).unwrap().0, cfg);
+    }
+
+    #[test]
+    fn corrupt_config_recovers_from_rolling_backup() {
+        let dir = TempDir::new();
+        let path = dir.config();
+        let mut cfg = Config::with_scenes();
+        cfg.hold_ms = 500;
+        cfg.save_at(&path, false).unwrap();
+        cfg.hold_ms = 600;
+        cfg.save_at(&path, true).unwrap();
+        // Saving rotated the previous good config into the rolling backup.
+        let bak = path.with_file_name(ROLLING_BACKUP);
+        assert_eq!(
+            Config::parse(&fs::read(&bak).unwrap()).unwrap().hold_ms,
+            500
+        );
+        fs::write(&path, b"{broken").unwrap();
+        let (recovered, notice) = Config::load_at(&path).unwrap();
+        assert_eq!(recovered.hold_ms, 500);
+        assert!(notice.is_some());
+        assert_eq!(Config::load_at(&path).unwrap().0.hold_ms, 500);
+    }
+
+    #[test]
+    fn migration_clamps_values_and_skips_bad_slots() {
+        let dir = TempDir::new();
+        let mut slots = vec![serde_json::Value::Null; 16];
+        slots[0] = serde_json::json!({"name":"好格","path":r"C:\Apps\good.EXE"});
+        slots[1] = serde_json::json!({"name":"","path":r"C:\Apps\empty.EXE"});
+        slots[2] = serde_json::json!({"name":"坏路径","path":r"relative\bad.exe"});
+        dir.seed(
+            &serde_json::to_vec(&serde_json::json!({
+                "schema_version":1,"enabled":true,"diagnostics":false,
+                "hold_ms":5000,"tolerance":0,"slots":slots
+            }))
+            .unwrap(),
+        );
+        let cfg = Config::load_at(&dir.config()).unwrap().0;
+        assert_eq!((cfg.hold_ms, cfg.tolerance), (1000, 2));
+        assert!(cfg.global[0].is_some());
+        assert!(cfg.global[1].is_none() && cfg.global[2].is_none());
     }
 
     #[test]
@@ -959,15 +1100,15 @@ mod tests {
         cfg.compact = true;
         cfg.slide = true;
         cfg.save_at(&path, false).unwrap();
-        let saved = Config::load_at(&path).unwrap();
+        let saved = Config::load_at(&path).unwrap().0;
         assert_eq!(cfg, saved);
         cfg.global[0] = None;
         cfg.slots_mut(Some(Scene::Excel)).swap(0, 15);
         cfg.save_at(&path, true).unwrap();
-        assert_ne!(saved, Config::load_at(&path).unwrap());
+        assert_ne!(saved, Config::load_at(&path).unwrap().0);
         saved.save_at(&path, true).unwrap();
-        assert_eq!(saved, Config::load_at(&path).unwrap());
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(saved, Config::load_at(&path).unwrap().0);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
     }
 
     #[test]
@@ -992,7 +1133,7 @@ mod tests {
         assert!(cfg.save_at(&path, true).is_err());
         cfg.global[0] = Some(cfg.new_entry("bad".into(), Kind::Builtin("unknown".into())));
         assert!(cfg.save_at(&path, true).is_err());
-        assert_eq!(Config::load_at(&path).unwrap(), good);
+        assert_eq!(Config::load_at(&path).unwrap().0, good);
     }
 
     #[test]

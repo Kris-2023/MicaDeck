@@ -960,12 +960,16 @@ unsafe fn run() -> Result<(), String> {
         return Ok(());
     }
     let path = config_path();
-    let cfg = Config::load().map_err(|msg| {
+    let (cfg, notice) = Config::load().map_err(|msg| {
         format!(
             "{msg}\n\n原配置已保留。请修复或备份后移走文件，再重新启动。\n{}",
             path.display()
         )
     })?;
+    if let Some(notice) = notice {
+        // Corrupt config was preserved and recovered; tell the user what happened.
+        error(null_mut(), &notice);
+    }
     let _gdi = GdiSession::start()?;
     let module = GetModuleHandleW(null());
     let mark = Icon::brand(48);
