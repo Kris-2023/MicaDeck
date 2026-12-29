@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM},
     Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
         TokenIntegrityLevel, SECURITY_MAX_SID_SIZE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
@@ -16,8 +16,9 @@ use windows_sys::Win32::{
     System::{
         LibraryLoader::GetModuleHandleW,
         Threading::{
-            GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-            PROCESS_QUERY_LIMITED_INFORMATION,
+            GetCurrentProcess, GetCurrentThreadId, GetExitCodeThread, OpenProcess,
+            OpenProcessToken, OpenThread, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            THREAD_QUERY_LIMITED_INFORMATION,
         },
     },
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -28,6 +29,12 @@ pub const WM_DISMISS_PANEL: u32 = WM_APP + 11;
 pub const WM_SLIDE_END: u32 = WM_APP + 14;
 const CONFIGURE: u32 = WM_APP + 8;
 const BUSY: u32 = WM_APP + 9;
+const REPLAY_MSG: u32 = WM_APP + 15;
+// Windows silently removes a low-level hook whose callback overruns
+// LowLevelHooksTimeout, with no notification. Reinstalling on a timer while
+// idle bounds the outage to one interval instead of until restart.
+const WATCHDOG_MS: u32 = 30_000;
+const INTEGRITY_TTL: Duration = Duration::from_secs(5);
 const REPLAY: usize = 0x4b515052;
 const DRAG_DOWN: usize = 0x4b515044;
 
@@ -121,70 +128,142 @@ impl Gesture {
 }
 
 pub struct Hook {
+    inner: RefCell<Inner>,
+}
+
+struct Inner {
+    target: usize,
     thread_id: u32,
     worker: Option<JoinHandle<()>>,
+    // Last requested state, reapplied if the hook thread has to be rebuilt.
+    delay: u32,
+    tolerance: u32,
+    busy: bool,
 }
 
 impl Hook {
     /// Starts in pass-through mode until configure() enables the gesture.
     pub fn start(hwnd: HWND) -> Result<Self, String> {
         let target = hwnd as usize;
-        let (tx, rx) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("micadeck-mouse".into())
-            .spawn(move || unsafe {
-                // Force creation of our message queue before publishing its ID.
-                let mut message: MSG = zeroed();
-                PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
-                WORKER.with(|w| {
-                    let mut state = w.borrow_mut();
-                    state.target = target as HWND;
-                    state.integrity = process_integrity(GetCurrentProcess());
-                });
-                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0);
-                if hook.is_null() {
-                    let _ = tx.send(Err(std::io::Error::last_os_error().to_string()));
-                    return;
-                }
-                if tx.send(Ok(GetCurrentThreadId())).is_ok() {
-                    while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-                        WORKER.with(|w| w.borrow_mut().message(&message));
-                    }
-                }
-                WORKER.with(|w| w.borrow_mut().handle(Event::Cancel));
-                UnhookWindowsHookEx(hook);
-            })
-            .map_err(|e| e.to_string())?;
-        let thread_id = rx.recv().map_err(|e| e.to_string())??;
+        let (thread_id, worker) = spawn(target)?;
         Ok(Self {
-            thread_id,
-            worker: Some(worker),
+            inner: RefCell::new(Inner {
+                target,
+                thread_id,
+                worker: Some(worker),
+                delay: 0,
+                tolerance: 0,
+                busy: false,
+            }),
         })
     }
 
     pub fn configure(&self, enabled: bool, hold_ms: u32, tolerance: u32) {
-        let delay = if enabled { hold_ms.clamp(200, 1000) } else { 0 };
-        unsafe {
-            PostThreadMessageW(
-                self.thread_id,
-                CONFIGURE,
-                delay as usize,
-                tolerance.clamp(2, 32) as isize,
-            );
-        }
+        let mut inner = self.inner.borrow_mut();
+        inner.delay = if enabled { hold_ms.clamp(200, 1000) } else { 0 };
+        inner.tolerance = tolerance.clamp(2, 32);
+        let (delay, tolerance) = (inner.delay, inner.tolerance);
+        inner.post(CONFIGURE, delay as usize, tolerance as isize);
     }
 
     pub fn set_busy(&self, busy: bool) {
-        unsafe {
-            PostThreadMessageW(self.thread_id, BUSY, busy as usize, 0);
+        let mut inner = self.inner.borrow_mut();
+        inner.busy = busy;
+        inner.post(BUSY, busy as usize, 0);
+    }
+}
+
+impl Inner {
+    fn post(&mut self, message: u32, w: usize, l: isize) {
+        if unsafe { PostThreadMessageW(self.thread_id, message, w, l) } != 0 {
+            return;
+        }
+        // A full queue drops one update; the next change resends the state.
+        // Only a dead thread needs rebuilding, otherwise two hooks would run.
+        if !thread_exited(self.thread_id) {
+            return;
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Ok((thread_id, worker)) = spawn(self.target) {
+            self.thread_id = thread_id;
+            self.worker = Some(worker);
+            unsafe {
+                PostThreadMessageW(
+                    self.thread_id,
+                    CONFIGURE,
+                    self.delay as usize,
+                    self.tolerance as isize,
+                );
+                PostThreadMessageW(self.thread_id, BUSY, self.busy as usize, 0);
+            }
         }
     }
 }
 
+fn thread_exited(thread_id: u32) -> bool {
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread_id);
+        if thread.is_null() {
+            return true;
+        }
+        let exited = WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
+        let mut code = 0;
+        let known = GetExitCodeThread(thread, &mut code) != 0;
+        CloseHandle(thread);
+        exited && known
+    }
+}
+
+fn spawn(target: usize) -> Result<(u32, JoinHandle<()>), String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("micadeck-mouse".into())
+        .spawn(move || unsafe {
+            // Force creation of our message queue before publishing its ID.
+            let mut message: MSG = zeroed();
+            PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+            WORKER.with(|w| {
+                let mut state = w.borrow_mut();
+                state.target = target as HWND;
+                state.integrity = process_integrity(GetCurrentProcess());
+                state.install();
+                state.watchdog = SetTimer(null_mut(), 0, WATCHDOG_MS, None);
+            });
+            let installed = WORKER.with(|w| !w.borrow().hook.is_null());
+            if !installed {
+                let _ = tx.send(Err(std::io::Error::last_os_error().to_string()));
+                return;
+            }
+            if tx.send(Ok(GetCurrentThreadId())).is_ok() {
+                while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                    WORKER.with(|w| w.borrow_mut().message(&message));
+                }
+            }
+            WORKER.with(|w| {
+                let mut state = w.borrow_mut();
+                state.handle(Event::Cancel);
+                if state.watchdog != 0 {
+                    KillTimer(null_mut(), state.watchdog);
+                    state.watchdog = 0;
+                }
+                if !state.hook.is_null() {
+                    UnhookWindowsHookEx(state.hook);
+                    state.hook = null_mut();
+                }
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    let thread_id = rx.recv().map_err(|e| e.to_string())??;
+    Ok((thread_id, worker))
+}
+
 impl Drop for Hook {
     fn drop(&mut self) {
-        if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } != 0 {
-            if let Some(worker) = self.worker.take() {
+        let mut inner = self.inner.borrow_mut();
+        if unsafe { PostThreadMessageW(inner.thread_id, WM_QUIT, 0, 0) } != 0 {
+            if let Some(worker) = inner.worker.take() {
                 let _ = worker.join();
             }
         }
@@ -203,6 +282,11 @@ struct Worker {
     integrity: Option<u32>,
     gesture: Gesture,
     timer: usize,
+    watchdog: usize,
+    hook: HHOOK,
+    // (pid, integrity level, checked at); keeps OpenProcess out of the
+    // hook callback for repeated clicks in the same application.
+    cache: Option<(u32, Option<u32>, Instant)>,
     delay: u32,
     tolerance: u32,
     busy: bool,
@@ -222,8 +306,23 @@ impl Worker {
                     self.handle(Event::Cancel);
                 }
             }
+            WM_TIMER if self.watchdog != 0 && msg.wParam == self.watchdog => {
+                // Reinstall while idle so a hook the system silently
+                // removed (callback timeout) heals within one interval.
+                // Mid-gesture the next tick retries instead.
+                if matches!(self.gesture, Gesture::Idle) {
+                    if !self.hook.is_null() {
+                        unsafe { UnhookWindowsHookEx(self.hook) };
+                        self.hook = null_mut();
+                    }
+                    self.install();
+                }
+            }
             WM_TIMER if self.timer != 0 && msg.wParam == self.timer => {
                 self.handle(Event::Timer);
+            }
+            REPLAY_MSG => {
+                replay(msg.wParam != 0);
             }
             #[cfg(test)]
             TEST_DOWN => {
@@ -235,6 +334,48 @@ impl Worker {
                 }));
             }
             _ => {}
+        }
+    }
+
+    fn install(&mut self) {
+        self.hook =
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0) };
+    }
+
+    fn can_replay(&mut self, point: POINT) -> bool {
+        let Some(own) = self.integrity else {
+            return false;
+        };
+        let mut pid = 0;
+        if unsafe { GetWindowThreadProcessId(WindowFromPoint(point), &mut pid) } == 0 {
+            return false;
+        }
+        if let Some((cached_pid, level, at)) = self.cache {
+            if cached_pid == pid && at.elapsed() < INTEGRITY_TTL {
+                return level.is_some_and(|level| level <= own);
+            }
+        }
+        let level = unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                None
+            } else {
+                let level = process_integrity(process);
+                CloseHandle(process);
+                level
+            }
+        };
+        self.cache = Some((pid, level, Instant::now()));
+        level.is_some_and(|level| level <= own)
+    }
+
+    // SendInput belongs in the message loop, not the hook callback: the
+    // callback has a system timeout, and overrunning it removes the hook.
+    fn defer_replay(&self, released: bool) {
+        let posted =
+            unsafe { PostThreadMessageW(GetCurrentThreadId(), REPLAY_MSG, released as usize, 0) };
+        if posted == 0 {
+            replay(released);
         }
     }
 
@@ -266,9 +407,7 @@ impl Worker {
             }
             // Leave swapped primary buttons, modified clicks and inaccessible
             // windows alone. Windows can block replay to elevated processes.
-            if chord()
-                || unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0
-                || !can_replay(point, self.integrity)
+            if chord() || unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 || !self.can_replay(point)
             {
                 return false;
             }
@@ -316,7 +455,7 @@ impl Worker {
                 if self.timer == 0 {
                     // A failed re-arm already owns a delayed button-down.
                     if matches!(event, Event::Timer) {
-                        replay(false);
+                        self.defer_replay(false);
                     }
                     self.gesture = Gesture::Idle;
                     return false;
@@ -324,10 +463,15 @@ impl Worker {
                 true
             }
             Action::RestoreDown => {
-                replay(false);
+                self.defer_replay(false);
                 false
             }
-            Action::RestoreClick => replay(true),
+            Action::RestoreClick => {
+                // Eat the release; the replayed click follows from the
+                // message loop a moment later.
+                self.defer_replay(true);
+                true
+            }
             Action::Show((x, y)) => {
                 if (cfg!(test) || !chord())
                     && unsafe { PostMessageW(self.target, WM_SHOW_PANEL, x as usize, y as isize) }
@@ -337,7 +481,8 @@ impl Worker {
                 }
                 let released = matches!(self.gesture, Gesture::Idle);
                 self.gesture = Gesture::Idle;
-                replay(released) && released
+                self.defer_replay(released);
+                released
             }
         }
     }
@@ -368,6 +513,8 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 // If the hardware release races ahead of the restored down, queue a release
 // behind that down. Otherwise Windows could finish the drag with right held.
+// This single SendInput stays in the callback: deferring it would let later
+// physical events overtake the release and break the ordering it protects.
 fn delayed_release(message: u32, injected: bool, tag: usize) -> bool {
     if message == WM_RBUTTONDOWN && (tag == DRAG_DOWN || !injected) {
         HANDOFF_PENDING.set(false);
@@ -389,23 +536,6 @@ fn chord() -> bool {
     ]
     .iter()
     .any(|&key| unsafe { GetAsyncKeyState(key as i32) < 0 })
-}
-
-fn can_replay(point: POINT, own: Option<u32>) -> bool {
-    let Some(own) = own else { return false };
-    unsafe {
-        let mut pid = 0;
-        if GetWindowThreadProcessId(WindowFromPoint(point), &mut pid) == 0 {
-            return false;
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return false;
-        }
-        let target = process_integrity(process);
-        CloseHandle(process);
-        target.is_some_and(|level| level <= own)
-    }
 }
 
 // Compare actual integrity levels. A boolean "elevated" flag would exclude
@@ -472,8 +602,16 @@ fn replay(released: bool) -> bool {
         let sent = unsafe { SendInput(1, &down, size) } == 1;
         if !sent {
             HANDOFF_PENDING.set(false);
+            return false;
         }
-        return sent;
+        // The replay is deferred to the message loop, so the hardware
+        // release may already have passed through. If the button is no
+        // longer held, close the click now instead of leaving it stuck.
+        if HANDOFF_PENDING.get() && unsafe { GetAsyncKeyState(VK_RBUTTON as i32) } >= 0 {
+            HANDOFF_PENDING.set(false);
+            replay_up();
+        }
+        return true;
     }
     let click = [
         button(MOUSEEVENTF_RIGHTDOWN, REPLAY),
@@ -497,7 +635,8 @@ mod tests {
     fn integrity_level_is_available_in_own_session() {
         let level = unsafe { process_integrity(GetCurrentProcess()) };
         assert!(level.is_some());
-        assert!(!can_replay(POINT { x: 0, y: 0 }, None));
+        let mut worker = Worker::default();
+        assert!(!worker.can_replay(POINT { x: 0, y: 0 }));
     }
 
     fn press() -> Press {
@@ -628,7 +767,12 @@ mod tests {
             let hook = Hook::start(hwnd).unwrap();
             let start = Instant::now();
             assert_ne!(
-                PostThreadMessageW(hook.thread_id, TEST_DOWN, (-1000i32) as usize, -21),
+                PostThreadMessageW(
+                    hook.inner.borrow().thread_id,
+                    TEST_DOWN,
+                    (-1000i32) as usize,
+                    -21
+                ),
                 0
             );
             let mut msg = zeroed();
