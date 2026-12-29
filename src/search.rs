@@ -1,11 +1,17 @@
 //! Search the user's panel, the fixed action catalog and local Start menu entries.
-//! Build the index on first use, discard it on close; no search history.
+//! The Start menu index is cached process-wide and rebuilt in the background;
+//! no search history.
 use crate::{
     actions,
     config::{self, Config, Kind, BUILTINS},
     desktop, wide,
 };
-use std::ptr::null;
+use std::{
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::*,
     System::LibraryLoader::GetModuleHandleW,
@@ -17,6 +23,77 @@ use windows_sys::Win32::{
     },
 };
 
+/// Posted to the search dialog when a background index build finishes.
+const WM_INDEX_READY: u32 = WM_APP + 16;
+/// How long a built index is served without a background refresh. Newly
+/// installed programs appear at most this long after the previous build,
+/// sooner when a search is open while the refresh lands.
+const INDEX_TTL: Duration = Duration::from_secs(300);
+
+type AppIndex = Arc<Vec<(String, PathBuf)>>;
+
+struct IndexCache {
+    apps: Option<AppIndex>,
+    built_at: Option<Instant>,
+    building: bool,
+    /// Dialogs waiting for the in-flight build to land.
+    waiting: Vec<usize>,
+}
+static INDEX: Mutex<IndexCache> = Mutex::new(IndexCache {
+    apps: None,
+    built_at: None,
+    building: false,
+    waiting: Vec::new(),
+});
+
+fn index() -> std::sync::MutexGuard<'static, IndexCache> {
+    INDEX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Current cached apps, if any, and whether a background rebuild is due.
+fn cached_apps() -> (Option<AppIndex>, bool) {
+    let cache = index();
+    let stale = cache.built_at.is_none_or(|at| at.elapsed() >= INDEX_TTL);
+    (cache.apps.clone(), stale)
+}
+
+/// Start a background index build unless one is already running. When
+/// `notify` is a live dialog handle it receives WM_INDEX_READY on completion;
+/// pass null to just warm the cache.
+fn build_index_async(notify: HWND) {
+    {
+        let mut cache = index();
+        if notify as usize != 0 {
+            cache.waiting.push(notify as usize);
+        }
+        if cache.building {
+            return;
+        }
+        cache.building = true;
+    }
+    std::thread::spawn(move || {
+        // A panic while scanning must not wedge the cache in `building`.
+        let apps = std::panic::catch_unwind(config::installed).unwrap_or_default();
+        let waiting = {
+            let mut cache = index();
+            cache.apps = Some(Arc::new(apps));
+            cache.built_at = Some(Instant::now());
+            cache.building = false;
+            std::mem::take(&mut cache.waiting)
+        };
+        for notify in waiting {
+            // SAFETY: posting to a destroyed dialog is harmless; the message
+            // id is private to this app and ignored by other windows.
+            unsafe { PostMessageW(notify as HWND, WM_INDEX_READY, 0, 0) };
+        }
+    });
+}
+
+/// Warm the index at startup so the first search usually opens complete.
+pub fn prewarm() {
+    build_index_async(null_mut());
+}
+
 struct Item {
     name: String,
     kind: Kind,
@@ -25,6 +102,9 @@ struct Item {
 }
 struct Search {
     items: Vec<Item>,
+    /// Items before the Start menu entries; app items are replaced wholesale
+    /// when a background index build lands.
+    base: usize,
     results: Vec<usize>,
     choice: Option<usize>,
     edit: bool,
@@ -70,14 +150,62 @@ impl Search {
         for &(id, name) in BUILTINS {
             add(name.into(), Kind::Builtin(id.into()), "动作");
         }
-        for (name, p) in config::installed() {
-            add(name, Kind::App(p), "应用");
-        }
-        Self {
+        let base = items.len();
+        let mut search = Self {
             items,
+            base,
             results: Vec::new(),
             choice: None,
             edit,
+        };
+        if let (Some(apps), _) = cached_apps() {
+            search.add_apps(&apps);
+        }
+        search
+    }
+    fn add_apps(&mut self, apps: &[(String, PathBuf)]) {
+        for (name, p) in apps {
+            if self
+                .items
+                .iter()
+                .any(|i| i.name == *name && i.kind == Kind::App(p.clone()))
+            {
+                continue;
+            }
+            let key = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            self.items.push(Item {
+                name: name.clone(),
+                keywords: format!("{name} {key}").to_lowercase(),
+                kind: Kind::App(p.clone()),
+                source: "应用",
+            });
+        }
+    }
+    /// Replace the app entries with the latest cached index, keeping the
+    /// current query and, when still present, the selected entry.
+    unsafe fn index_ready(&mut self, h: HWND) {
+        let Some(apps) = cached_apps().0 else {
+            return;
+        };
+        let selected = self
+            .selected(h)
+            .map(|i| (self.items[i].name.clone(), self.items[i].kind.clone()));
+        self.items.truncate(self.base);
+        self.add_apps(&apps);
+        self.refresh(h);
+        if let Some((name, kind)) = selected {
+            if let Some(pos) = self
+                .results
+                .iter()
+                .position(|&i| self.items[i].name == name && self.items[i].kind == kind)
+            {
+                SendDlgItemMessageW(h, 302, LB_SETCURSEL, pos, 0);
+                self.preview(h);
+            }
         }
     }
     fn filter(&mut self, query: &str) {
@@ -191,13 +319,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         );
         SetWindowSubclass(GetDlgItem(h, 301), Some(arrows), 1, 0);
         s.refresh(h);
+        if cached_apps().1 {
+            build_index_async(h);
+        }
         return 1;
     }
     if msg == WM_CLOSE {
         EndDialog(h, 0);
         return 1;
     }
-    if msg != WM_COMMAND {
+    if msg != WM_COMMAND && msg != WM_INDEX_READY {
         return 0;
     }
     let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Search;
@@ -205,6 +336,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         return 0;
     }
     let s = &mut *ptr;
+    if msg == WM_INDEX_READY {
+        s.index_ready(h);
+        return 1;
+    }
     match ((w & 0xffff) as u32, (w >> 16) as u32) {
         (301, EN_CHANGE) => s.refresh(h),
         (302, LBN_SELCHANGE) => s.preview(h),
@@ -236,6 +371,7 @@ mod tests {
                 source: "动作",
                 keywords: "清理链接 url utm".into(),
             }],
+            base: 1,
             results: vec![],
             choice: None,
             edit: false,

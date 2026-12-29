@@ -1046,6 +1046,7 @@ unsafe fn run() -> Result<(), String> {
         return Err("无法添加托盘图标，请在桌面就绪后重试。".into());
     }
     DragAcceptFiles(hwnd, 1);
+    search::prewarm();
     SetTimer(hwnd, LEGACY, 1800, None);
     show(hwnd, cursor(), false);
     let mut msg: MSG = zeroed();
